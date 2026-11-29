@@ -1,7 +1,11 @@
 # Jellyfin Now Playing — Omarchy bar widget
 
-Who is watching Jellyfin, and **whether the server is transcoding for them**. Read-only: it never
-controls playback.
+Who is watching Jellyfin, and **whether the server is transcoding for them** — with a remote for each
+stream: play/pause, stop, next/previous, ±30s seek, volume and mute.
+
+This is **not a read-only plugin**. Polling only reads, but every control button sends an authenticated
+`POST` to your Jellyfin server, which passes the command to the client that is playing. See
+[What it sends to the server](#what-it-sends-to-the-server).
 
 Quiet when the server is reachable and nobody is watching. A *fault* stays visible and worded, because a
 hidden widget and a broken widget must not look the same.
@@ -21,6 +25,26 @@ quiet, and a genuinely dead server still speaks up within a minute.
 
 Use a **dedicated** Jellyfin API key (Dashboard → API Keys). Jellyfin keys are unscoped, so a separate key
 means revoking this machine's access never breaks anything else.
+
+## What it sends to the server
+
+Every request goes to the Jellyfin server named in the config (its LAN or public address), authenticated
+with the API key from that file. Nothing is sent anywhere else.
+
+| When | Request | Effect |
+|------|---------|--------|
+| Every poll | `GET /Sessions`; poster images (`GET /Items/<id>/Images/Primary`, fetched without the key) | Read only. |
+| Play/pause, stop, next, previous | `POST /Sessions/<id>/Playing/<PlayPause\|Stop\|NextTrack\|PreviousTrack>` | **Write.** Changes playback on that client. |
+| −30s / +30s | `GET /Sessions`, then `POST /Sessions/<id>/Playing/Seek` | **Write.** Moves the playback position. |
+| Volume down / up, mute | `POST /Sessions/<id>/Command/<VolumeDown\|VolumeUp\|ToggleMute>` | **Write.** Changes volume or mute on that client. |
+
+- Controls act only when a button is pressed (or `backend.sh control` is run); the widget never sends a
+  command on its own. They affect **other people's streams too**: any session the key can see can be paused,
+  stopped, skipped, seeked or muted from this bar.
+- Jellyfin API keys are unscoped, so the key that lets the widget read sessions is also what authorises
+  these writes — and everything else an API key can do on the server. Use a dedicated key, keep the config
+  at mode 600, and revoke the key to cut this machine off.
+- The plugin does not change the library, users or server settings, and deletes nothing.
 
 ## Install on a new machine
 
