@@ -215,6 +215,67 @@ fi
 rm -f "$ENDPOINT"
 run "an oversized response is refused" '"error":"response too large"' "{\"url\":\"$UB\",\"token\":\"$GOOD_TOKEN\"}"
 
+echo "LAN address private-boundary safety:"
+rm -f "$ENDPOINT"
+run "a public literal IP in url over http:// is refused" '"error":"url must be https unless it is a private or loopback address"' "{\"url\":\"http://203.0.113.10:8095\",\"token\":\"$GOOD_TOKEN\"}"
+run "a control refuses a public literal IP over http://" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"http://8.8.8.8:8095\",\"token\":\"$GOOD_TOKEN\"}" control sess1 playpause
+run "a non-http scheme in url is refused" '"error":"url must be https unless it is a private or loopback address"' "{\"url\":\"file:///etc/passwd\",\"token\":\"$GOOD_TOKEN\"}"
+run "an https:// url is accepted" '"ok":true' "{\"url\":\"$UT\",\"token\":\"$GOOD_TOKEN\"}"
+
+# Verify connection-level DNS enforcement without touching real DNS:
+# - a hostname resolving to a public IP is refused before opening a socket
+# - a hostname resolving to mixed [private, public] IPs is refused before opening a socket
+# - a hostname resolving to loopback connects directly to the verified IP
+# - IPv4-mapped IPv6 public address is refused while private is allowed
+if python3 - "$PLUGIN" "$PORT" "$GOOD_TOKEN" "$WORK/seen-token.txt" <<'PY'
+import os, socket, sys
+sys.path.insert(0, sys.argv[1])
+port = int(sys.argv[2])
+token = sys.argv[3]
+seen_log = sys.argv[4]
+import jellyfin
+
+orig_getaddrinfo = socket.getaddrinfo
+
+def expect_refused(fake_infos, label):
+    if os.path.exists(seen_log):
+        os.unlink(seen_log)
+    socket.getaddrinfo = lambda h, p, *a, **kw: fake_infos
+    try:
+        try:
+            jellyfin._call("lan", "http://evil.local:%d" % port, token, "/Sessions", "GET", 2.0)
+            raise AssertionError("%s: expected EndpointRefused" % label)
+        except jellyfin.EndpointRefused:
+            pass
+        assert not os.path.exists(seen_log), "%s: token was sent!" % label
+    finally:
+        socket.getaddrinfo = orig_getaddrinfo
+
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))], "public DNS")
+expect_refused([
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port)),
+], "mixed private+public DNS")
+expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0))], "ipv4-mapped public")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", port))], "unspecified 0.0.0.0")
+
+# A hostname resolving solely to loopback succeeds and carries the token.
+if os.path.exists(seen_log):
+    os.unlink(seen_log)
+socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+try:
+    res = jellyfin._call("lan", "http://box.local:%d" % port, token, "/Sessions", "GET", 2.0)
+    assert res == [], "unexpected result: %r" % (res,)
+    assert open(seen_log).read() == token
+finally:
+    socket.getaddrinfo = orig_getaddrinfo
+PY
+then
+  pass=$((pass + 1)); echo "  ok    connection-level DNS private-address boundary enforced"
+else
+  fail=$((fail + 1)); echo "  FAIL  connection-level DNS private-address boundary check failed"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "backend config: all $pass assertions passed"

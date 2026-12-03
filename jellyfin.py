@@ -16,8 +16,11 @@ The token is read from the config file path, never taken from argv, so it stays
 out of `ps`.
 """
 
+import http.client
+import ipaddress
 import json
 import os
+import socket
 import stat
 import sys
 import time
@@ -56,6 +59,101 @@ class EndpointRefused(Exception):
     will parse. The message is what the widget shows."""
 
 
+# Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
+# Spelled out rather than ipaddress.is_private, which also covers reserved,
+# unspecified and documentation ranges.
+_PRIVATE_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+_HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+
+
+def _is_private_ip(addr):
+    """True when addr is a private, link-local, or loopback IP address."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
+
+
+class _PrivateHTTPConnection(http.client.HTTPConnection):
+    """Plain HTTP connection restricted to private or loopback IP addresses.
+
+    Resolves the host once, requires every returned IP to be private/loopback,
+    connects directly to that verified sockaddr (eliminating DNS-rebinding
+    TOCTOU), and checks getpeername() before returning so the API token is
+    never written to a public peer.
+    """
+
+    def connect(self):
+        if self._tunnel_host:
+            raise EndpointRefused("http proxy tunnel is not allowed")
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos or not all(_is_private_ip(info[4][0]) for info in infos):
+            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        last_err = None
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sockaddr)
+                if not _is_private_ip(sock.getpeername()[0]):
+                    raise EndpointRefused(_HTTP_PRIVATE_MSG)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.sock = sock
+                return
+            except EndpointRefused:
+                if sock is not None:
+                    sock.close()
+                raise
+            except OSError as e:
+                last_err = e
+                if sock is not None:
+                    sock.close()
+        if last_err is not None:
+            raise last_err
+        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+
+
+class _PrivateHTTPHandler(urllib.request.HTTPHandler):
+    """Enforce the private-address boundary on every plain-HTTP connection."""
+
+    def http_open(self, req):
+        if req.has_proxy():
+            raise EndpointRefused("http cannot use a proxy")
+        return self.do_open(_PrivateHTTPConnection, req)
+
+
+class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
+    """Never send plain-HTTP LAN traffic through an environment HTTP proxy."""
+
+    def __init__(self):
+        proxies = {
+            k: v for k, v in urllib.request.getproxies().items()
+            if k.lower() == "https"
+        }
+        super().__init__(proxies)
+
+
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """urllib copies request headers onto a redirected request, so following a 3xx
     would replay the Authorization header to wherever Location points. Returning
@@ -65,7 +163,26 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirects)
+_OPENER = urllib.request.build_opener(
+    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
+)
+
+
+def _validate_url(which, url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise EndpointRefused(
+            "public_url must be https" if which == "public" else _HTTP_PRIVATE_MSG
+        )
+    if which == "public" and parts.scheme != "https":
+        raise EndpointRefused("public_url must be https")
+    if parts.scheme == "http":
+        try:
+            ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
+        except ValueError:
+            ip = None
+        if ip is not None and not _is_private_ip(ip):
+            raise EndpointRefused(_HTTP_PRIVATE_MSG)
 
 
 def load_config():
@@ -225,10 +342,10 @@ def _save_json(path, data):
 
 def _call(which, base, token, path, method, timeout):
     url = base + path
-    # The LAN address may be plain HTTP on a trusted network; the public one
-    # carries the token across the internet and must be HTTPS.
-    if which == "public" and urllib.parse.urlsplit(url).scheme != "https":
-        raise EndpointRefused("public_url must be https")
+    # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
+    # when the actual connected address is private or loopback, enforced here
+    # for literal IPs and on the socket in _PrivateHTTPConnection for hostnames.
+    _validate_url(which, url)
     req = urllib.request.Request(
         url,
         data=b"" if method == "POST" else None,
