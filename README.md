@@ -162,7 +162,7 @@ one-click action with no side effects.
 | `control.py` | One command to one session. Separate route for transport vs general commands |
 | `backend-config.test.sh` | `bash backend-config.test.sh` — config parsing against a stub server |
 | `state-write-safety.test.sh` | `bash state-write-safety.test.sh` — state writes never follow a planted symlink and refuse a state directory others can write |
-| `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — artwork is fetched through the byte-limited validated transport, checked as a real raster image, cached safely, and loaded in QML only via `file:///` |
+| `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — artwork is fetched through the byte-limited, deadline-bounded transport (capped in count and total elapsed time per poll), checked as a real raster image, cached safely, and loaded in QML only via `file:///` |
 | `plain-text.test.sh` | `bash plain-text.test.sh` — every Text element in every `.qml` sets `textFormat: Text.PlainText`, so server-supplied strings are never read as markup |
 | `jellyfin.png` / `.svg` | Bar icon and popup header mark |
 
@@ -237,6 +237,12 @@ Three decisions worth keeping:
   malformed payloads are rejected), written atomically under `~/.local/state/omarchy-jellyfin/posters/`
   using the same symlink-safe descriptor checks as `endpoint.json` (bounded to 32 cached files), and
   handed to QML as a local `file:///` URI. `Panel.qml` refuses any non-`file:///` source.
+- **Bounded per-poll artwork budget.** Uncached poster fetches are deduplicated within a poll, capped at
+  **4 network fetches** per poll, and bounded by a shared **2.0s total wall-clock deadline** (with
+  per-request wall-clock deadlines of 1.5s on LAN / 2.0s on public enforced across connect, TLS, headers,
+  and body reads so slow-drip responses cannot extend a socket timeout). Cached posters on disk are still
+  served immediately even if the network budget is exhausted, and any deferred posters populate on the next
+  poll without blocking playback status.
 - **No credential is attached to the image request.** Jellyfin serves `/Items/<id>/Images/*`
   unauthenticated, so the API token never leaves the authenticated `/Sessions` and control requests.
 - **Posters load over the API address that answered, not `web_base`.** `backend.sh` passes both: `web_base` builds

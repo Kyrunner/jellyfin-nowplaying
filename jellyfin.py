@@ -18,6 +18,7 @@ out of `ps`.
 
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -47,7 +48,12 @@ ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 PUBLIC_STICKY_SEC = 600
 LAN_TIMEOUT = 2.5
 PUBLIC_TIMEOUT = 10
-ARTWORK_PUBLIC_TIMEOUT = 5
+# Artwork requests are strictly bounded both per request and across a whole poll
+# so slow or numerous uncached posters can never stall playback status updates.
+ARTWORK_LAN_TIMEOUT = 1.5
+ARTWORK_PUBLIC_TIMEOUT = 2.0
+ARTWORK_POLL_BUDGET_SEC = 2.0
+MAX_ARTWORK_FETCHES_PER_POLL = 4
 
 # A reply is read up to this many bytes and no further. /Sessions for a busy
 # server is tens of KB; anything past this is not Jellyfin answering us.
@@ -113,6 +119,114 @@ def _is_private_ip(addr):
     return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
 
 
+def _remaining(deadline):
+    """Seconds remaining until monotonic `deadline`, or TimeoutError if elapsed."""
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("request deadline exceeded")
+    return rem
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    """Raw readable stream backed by a _DeadlineSocket."""
+
+    def __init__(self, dsock):
+        self._dsock = dsock
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        self._checkClosed()
+        while True:
+            try:
+                return self._dsock.recv_into(b)
+            except InterruptedError:
+                continue
+
+    def close(self):
+        if not self.closed:
+            super().close()
+            self._dsock._decref_io()
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing a shared monotonic wall-clock deadline on every
+    send, recv, and makefile() read so slowloris headers or slow-drip bodies
+    cannot reset a per-read socket timeout indefinitely."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._io_refs = 0
+        self._closed = False
+
+    def _arm(self):
+        rem = _remaining(self._deadline)
+        self._sock.settimeout(rem)
+        return rem
+
+    def recv(self, bufsize, flags=0):
+        self._arm()
+        return self._sock.recv(bufsize, flags) if flags else self._sock.recv(bufsize)
+
+    def recv_into(self, buf, nbytes=0, flags=0):
+        self._arm()
+        if flags:
+            return self._sock.recv_into(buf, nbytes, flags)
+        if nbytes:
+            return self._sock.recv_into(buf, nbytes)
+        return self._sock.recv_into(buf)
+
+    def send(self, data, flags=0):
+        self._arm()
+        return self._sock.send(data, flags) if flags else self._sock.send(data)
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data)
+        total = len(view)
+        sent = 0
+        while sent < total:
+            n = self.send(view[sent:], flags)
+            if n == 0:
+                raise OSError("socket connection broken")
+            sent += n
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if "r" not in mode or "w" in mode:
+            raise ValueError("only read mode is supported")
+        self._io_refs += 1
+        raw = _DeadlineRawIO(self)
+        if buffering == 0:
+            return raw
+        bufsize = (
+            io.DEFAULT_BUFFER_SIZE
+            if (buffering is None or buffering < 0)
+            else buffering
+        )
+        return io.BufferedReader(raw, buffer_size=bufsize)
+
+    def _decref_io(self):
+        self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            if self._io_refs <= 0:
+                self._sock.close()
+
+    def settimeout(self, value):
+        if value is None:
+            return
+        rem = _remaining(self._deadline)
+        self._sock.settimeout(min(float(value), rem))
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
 class _PrivateHTTPConnection(http.client.HTTPConnection):
     """Plain HTTP connection restricted to private or loopback IP addresses.
 
@@ -121,6 +235,8 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
     TOCTOU), and checks getpeername() before returning so the API token is
     never written to a public peer.
     """
+
+    _deadline = None
 
     def connect(self):
         if self._tunnel_host:
@@ -133,7 +249,9 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
             sock = None
             try:
                 sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                if self._deadline is not None:
+                    sock.settimeout(_remaining(self._deadline))
+                elif self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
                     sock.settimeout(self.timeout)
                 if self.source_address:
                     sock.bind(self.source_address)
@@ -144,7 +262,11 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
-                self.sock = sock
+                self.sock = (
+                    _DeadlineSocket(sock, self._deadline)
+                    if self._deadline is not None
+                    else sock
+                )
                 return
             except EndpointRefused:
                 if sock is not None:
@@ -154,9 +276,68 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                 last_err = e
                 if sock is not None:
                     sock.close()
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise TimeoutError("request deadline exceeded") from e
         if last_err is not None:
             raise last_err
         raise EndpointRefused(_HTTP_PRIVATE_MSG)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection enforcing a shared monotonic deadline across TCP
+    connect, proxy tunnel (if any), TLS handshake, and all reads/writes."""
+
+    _deadline = None
+
+    def connect(self):
+        deadline = self._deadline
+        if deadline is None:
+            super().connect()
+            return
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError("getaddrinfo returns an empty list")
+        sock = None
+        last_err = None
+        for af, socktype, proto, _canonname, sockaddr in infos:
+            s = None
+            try:
+                s = socket.socket(af, socktype, proto)
+                s.settimeout(_remaining(deadline))
+                if self.source_address:
+                    s.bind(self.source_address)
+                s.connect(sockaddr)
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                sock = s
+                break
+            except OSError as e:
+                last_err = e
+                if s is not None:
+                    s.close()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("request deadline exceeded") from e
+        if sock is None:
+            raise last_err or OSError("unable to connect")
+        try:
+            if self._tunnel_host:
+                self.sock = _DeadlineSocket(sock, deadline)
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            sock.settimeout(_remaining(deadline))
+            tls_sock = self._context.wrap_socket(sock, server_hostname=server_hostname)
+            self.sock = _DeadlineSocket(tls_sock, deadline)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            raise
 
 
 class _PrivateHTTPHandler(urllib.request.HTTPHandler):
@@ -188,9 +369,30 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
-)
+def _deadline_opener(deadline):
+    """Build a urllib opener whose HTTP and HTTPS connections enforce the
+    private-address boundary, refuse redirects, strip plain-HTTP proxies, and
+    abort any socket operation once monotonic `deadline` has elapsed."""
+
+    class _HTTPConn(_PrivateHTTPConnection):
+        _deadline = deadline
+
+    class _HTTPSConn(_DeadlineHTTPSConnection):
+        _deadline = deadline
+
+    class _HTTPHandler(_PrivateHTTPHandler):
+        def http_open(self, req):
+            if req.has_proxy():
+                raise EndpointRefused("http cannot use a proxy")
+            return self.do_open(_HTTPConn, req)
+
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_HTTPSConn, req, context=self._context)
+
+    return urllib.request.build_opener(
+        _HttpsOnlyProxyHandler, _HTTPHandler, _HTTPSHandler, _NoRedirects
+    )
 
 
 def _validate_url(which, url):
@@ -608,13 +810,77 @@ def _prune_posters(pfd, keep_name):
         pass
 
 
-def _fetch_artwork_bytes(which, url):
+class PosterBudget:
+    """Bounds uncached artwork requests in both count and total elapsed time
+    across a single poll, while reusing the verified cache directory descriptor
+    and deduplicating repeated (item_id, tag) targets.
+
+    Cached posters already on disk are served without consuming network fetch
+    slots or being blocked when the network budget is exhausted.
+    """
+
+    def __init__(
+        self,
+        max_fetches=MAX_ARTWORK_FETCHES_PER_POLL,
+        budget_sec=ARTWORK_POLL_BUDGET_SEC,
+    ):
+        self.max_fetches = max(0, int(max_fetches))
+        self.budget_sec = max(0.0, float(budget_sec))
+        self.deadline = time.monotonic() + self.budget_sec
+        self.fetches = 0
+        self._seen = {}
+        self._pfd = None
+        self._posters_dir = None
+        self._cached_names = None
+        self._dir_failed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._pfd is not None:
+            try:
+                os.close(self._pfd)
+            except OSError:
+                pass
+            self._pfd = None
+        self._posters_dir = None
+        self._cached_names = None
+
+    def _ensure_dir(self):
+        if self._dir_failed:
+            return None, None
+        if self._pfd is None:
+            try:
+                self._pfd, self._posters_dir = _posters_dir_fd()
+                try:
+                    self._cached_names = set(os.listdir(self._pfd))
+                except OSError:
+                    self._cached_names = None
+            except Exception:
+                self._dir_failed = True
+                return None, None
+        return self._pfd, self._posters_dir
+
+
+def _fetch_artwork_bytes(which, url, deadline=None):
     _validate_url(which, url)
-    timeout = LAN_TIMEOUT if which == "lan" else ARTWORK_PUBLIC_TIMEOUT
+    default_timeout = ARTWORK_LAN_TIMEOUT if which == "lan" else ARTWORK_PUBLIC_TIMEOUT
+    now = time.monotonic()
+    eff_deadline = (
+        now + default_timeout
+        if deadline is None
+        else min(float(deadline), now + default_timeout)
+    )
+    rem = _remaining(eff_deadline)
     # No Authorization header: Jellyfin serves /Items/<id>/Images/* unauthenticated,
     # and the token must never leave the authenticated API requests.
     req = urllib.request.Request(url, method="GET")
-    with _OPENER.open(req, timeout=timeout) as r:
+    with _deadline_opener(eff_deadline).open(req, timeout=rem) as r:
         if r.geturl() != url:
             raise EndpointRefused("redirected")
         ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -630,6 +896,7 @@ def _fetch_artwork_bytes(which, url):
         chunks = []
         total = 0
         while total <= MAX_ARTWORK_BYTES:
+            _remaining(eff_deadline)
             chunk = r.read(min(65536, MAX_ARTWORK_BYTES + 1 - total))
             if not chunk:
                 break
@@ -642,9 +909,10 @@ def _fetch_artwork_bytes(which, url):
         return b"".join(chunks)
 
 
-def fetch_poster(which, base, item_id, tag, max_height=180):
-    """Fetch a poster through the byte-limited, validated transport and return a
-    local file:// URI to the verified image, or None if unavailable or rejected."""
+def fetch_poster(which, base, item_id, tag, max_height=180, budget=None):
+    """Fetch a poster through the byte-limited, deadline-bounded transport and
+    return a local file:// URI to the verified image, or None if unavailable,
+    rejected, or deferred by `budget`."""
     if not base or not isinstance(item_id, str) or not isinstance(tag, str):
         return None
     if not _SAFE_ID_RE.fullmatch(item_id) or not _SAFE_ID_RE.fullmatch(tag):
@@ -656,26 +924,56 @@ def fetch_poster(which, base, item_id, tag, max_height=180):
     if not (1 <= mh <= MAX_IMAGE_DIM):
         return None
 
+    clean_base = base.rstrip("/")
     url = "%s/Items/%s/Images/Primary?tag=%s&maxHeight=%d" % (
-        base.rstrip("/"), item_id, tag, mh
+        clean_base, item_id, tag, mh
     )
     try:
         _validate_url(which, url)
     except EndpointRefused:
         return None
 
+    seen_key = (which, clean_base, item_id, tag, mh)
+    if budget is not None and seen_key in budget._seen:
+        return budget._seen[seen_key]
+
     key = hashlib.sha256(("%s\0%s\0%d" % (item_id, tag, mh)).encode("utf-8")).hexdigest()[:32]
     pfd = None
+    owns_pfd = budget is None
     tmp = None
     try:
-        pfd, posters_dir = _posters_dir_fd()
-        cached = _read_cached_poster(pfd, posters_dir, key)
+        if budget is not None:
+            pfd, posters_dir = budget._ensure_dir()
+            if pfd is None:
+                budget._seen[seen_key] = None
+                return None
+        else:
+            pfd, posters_dir = _posters_dir_fd()
+
+        if budget is None or budget._cached_names is None or any(
+            ("%s.%s" % (key, ext)) in budget._cached_names for ext in _IMAGE_EXTS
+        ):
+            cached = _read_cached_poster(pfd, posters_dir, key)
+        else:
+            cached = None
         if cached:
+            if budget is not None:
+                budget._seen[seen_key] = cached
             return cached
 
-        data = _fetch_artwork_bytes(which, url)
+        deadline = None
+        if budget is not None:
+            if budget.fetches >= budget.max_fetches or time.monotonic() >= budget.deadline:
+                budget._seen[seen_key] = None
+                return None
+            budget.fetches += 1
+            deadline = budget.deadline
+
+        data = _fetch_artwork_bytes(which, url, deadline=deadline)
         ext = validate_image(data)
         if not ext:
+            if budget is not None:
+                budget._seen[seen_key] = None
             return None
 
         fname = "%s.%s" % (key, ext)
@@ -690,8 +988,15 @@ def fetch_poster(which, base, item_id, tag, max_height=180):
         os.replace(tmp, fname, src_dir_fd=pfd, dst_dir_fd=pfd)
         tmp = None
         _prune_posters(pfd, fname)
-        return pathlib.Path(posters_dir, fname).as_uri()
+        if budget is not None and budget._cached_names is not None:
+            budget._cached_names.add(fname)
+        uri = pathlib.Path(posters_dir, fname).as_uri()
+        if budget is not None:
+            budget._seen[seen_key] = uri
+        return uri
     except Exception:
+        if budget is not None:
+            budget._seen[seen_key] = None
         return None
     finally:
         if pfd is not None:
@@ -700,7 +1005,8 @@ def fetch_poster(which, base, item_id, tag, max_height=180):
                     os.unlink(tmp, dir_fd=pfd)
                 except OSError:
                     pass
-            os.close(pfd)
+            if owns_pfd:
+                os.close(pfd)
 
 
 def _call(which, base, token, path, method, timeout):
@@ -709,6 +1015,8 @@ def _call(which, base, token, path, method, timeout):
     # when the actual connected address is private or loopback, enforced here
     # for literal IPs and on the socket in _PrivateHTTPConnection for hostnames.
     _validate_url(which, url)
+    deadline = time.monotonic() + float(timeout)
+    rem = _remaining(deadline)
     req = urllib.request.Request(
         url,
         data=b"" if method == "POST" else None,
@@ -716,13 +1024,21 @@ def _call(which, base, token, path, method, timeout):
         method=method,
     )
     try:
-        with _OPENER.open(req, timeout=timeout) as r:
+        with _deadline_opener(deadline).open(req, timeout=rem) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
-            raw = r.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
+            chunks = []
+            total = 0
+            while total <= MAX_RESPONSE_BYTES:
+                _remaining(deadline)
+                chunk = r.read(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
                 raise EndpointRefused("response too large")
-            raw = raw.decode("utf-8")
+            raw = b"".join(chunks).decode("utf-8")
             return json.loads(raw) if raw.strip() else None
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):

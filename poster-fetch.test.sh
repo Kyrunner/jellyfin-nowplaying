@@ -26,7 +26,7 @@ export STUB_CERT="$WORK/cert.pem" STUB_CERTKEY="$WORK/key.pem"
 export STATE_JSON="$WORK/stub-state.json"
 
 python3 - <<'PY' &
-import http.server, json, os, re, ssl, struct, threading, urllib.parse, zlib
+import http.server, json, os, re, ssl, struct, threading, time, urllib.parse, zlib
 
 PORT = int(os.environ["STUB_PORT"])
 TLS_PORT = int(os.environ["TLS_PORT"])
@@ -142,11 +142,59 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 })
                 save_state()
 
-            if item_id == "movie_png":
+            if item_id == "movie_png" or item_id.startswith("bulk_"):
                 body = VALID_PNG_2 if tag == "tag2" else VALID_PNG
                 self._send_bytes(200, "image/png", body)
             elif item_id == "series_jpg":
                 self._send_bytes(200, "image/jpeg", VALID_JPG)
+            elif item_id == "slow_body":
+                # Trickles 1 byte every 50ms: resets naive per-read socket timeouts
+                # forever unless a total wall-clock deadline is enforced.
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(VALID_PNG) + 200))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for b in VALID_PNG[:16]:
+                        self.wfile.write(bytes([b]))
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                    for _ in range(200):
+                        self.wfile.write(b"\x00")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
+            elif item_id == "slow_headers":
+                # Slowloris header trickle: sends one header line every 50ms.
+                self.close_connection = True
+                try:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n")
+                    self.wfile.flush()
+                    for i in range(200):
+                        time.sleep(0.05)
+                        self.wfile.write(("X-Pad-%d: a\r\n" % i).encode("ascii"))
+                        self.wfile.flush()
+                    self.wfile.write(b"Content-Length: 0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            elif item_id.startswith("hang_"):
+                # Accepts connection and trickles slowly for 10s.
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for _ in range(200):
+                        self.wfile.write(b"\x89")
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                except OSError:
+                    pass
             elif item_id == "oversized_cl":
                 # Advertises > 1 MiB Content-Length and tries to send it.
                 body = VALID_PNG + (b"x" * (1200 * 1024))
@@ -242,7 +290,7 @@ for p in "$PORT" "$TLS_PORT" "$CATCH_PORT"; do
 done
 
 python3 - "$PLUGIN" "$WORK" "$PORT" "$TLS_PORT" "$GOOD_TOKEN" "$STATE_JSON" <<'PY'
-import json, os, pathlib, shutil, socket, struct, subprocess, sys, urllib.parse, urllib.request, zlib
+import json, os, pathlib, shutil, socket, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
 
 PLUGIN, WORK, PORT, TLS_PORT, TOKEN, STATE_JSON = sys.argv[1:7]
 PORT = int(PORT)
@@ -539,6 +587,142 @@ check("cache pruning caps posters dir at MAX_CACHED_POSTERS",
       res_prune is not None and len(remaining) == jellyfin.MAX_CACHED_POSTERS
       and os.path.basename(uri_to_path(res_prune)) in remaining,
       len(remaining))
+
+print("artwork fetch count cap, deduplication, and wall-clock deadlines:")
+def make_session(idx, item_id, tag="t1"):
+    return {
+        "Id": f"sess_{idx}",
+        "UserName": "viewer",
+        "DeviceName": f"Device {idx}",
+        "Client": "Player",
+        "SupportsRemoteControl": True,
+        "SupportsMediaControl": True,
+        "PlayState": {"IsPaused": False, "PositionTicks": 0, "CanSeek": True},
+        "NowPlayingItem": {
+            "Id": item_id,
+            "Name": f"Item {idx}",
+            "Type": "Movie",
+            "RunTimeTicks": 36000000000,
+            "ImageTags": {"Primary": tag},
+        },
+    }
+
+# 1. Per-poll uncached fetch cap (MAX_ARTWORK_FETCHES_PER_POLL = 4) across 8 streams.
+clear_posters()
+set_sessions([make_session(i, f"bulk_{i}", "t1") for i in range(8)])
+rc_b1, out_b1 = run_backend(LAN_CFG)
+st_b1 = read_stub_state()
+posters_b1 = [s["poster_url"] for s in out_b1["streams"]]
+check("poll with 8 uncached streams publishes all 8 streams and caps network fetches",
+      rc_b1 == 0 and out_b1["ok"] is True
+      and len(out_b1["streams"]) == 8
+      and len(st_b1["image_requests"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
+      and sum(1 for p in posters_b1 if isinstance(p, str) and p.startswith("file:///")) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
+      and sum(1 for p in posters_b1 if p is None) == 8 - jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
+      (len(st_b1["image_requests"]), posters_b1))
+
+# Second poll fills the remaining 4 without re-fetching the first 4.
+rc_b2, out_b2 = run_backend(LAN_CFG)
+st_b2 = read_stub_state()
+posters_b2 = [s["poster_url"] for s in out_b2["streams"]]
+check("second poll caches remaining 4 streams using disk hits for the first 4",
+      rc_b2 == 0 and out_b2["ok"] is True
+      and len(st_b2["image_requests"]) == 8
+      and all(isinstance(p, str) and p.startswith("file:///") for p in posters_b2),
+      (len(st_b2["image_requests"]), posters_b2))
+
+# 2. In-poll deduplication + cached poster served even after uncached cap is reached.
+clear_posters()
+pre_cached = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "bulk_cached", "t1")
+set_sessions([
+    make_session(0, "bulk_dup", "t1"),
+    make_session(1, "bulk_dup", "t1"),  # duplicate of stream 0
+    make_session(2, "bulk_u1", "t1"),
+    make_session(3, "bulk_u2", "t1"),
+    make_session(4, "bulk_u3", "t1"),   # 4th unique uncached fetch
+    make_session(5, "bulk_u4", "t1"),   # 5th unique uncached -> deferred
+    make_session(6, "bulk_cached", "t1"),  # already on disk -> still served
+])
+rc_d, out_d = run_backend(LAN_CFG)
+st_d = read_stub_state()
+pd = [s["poster_url"] for s in out_d["streams"]]
+check("in-poll deduplication avoids duplicate fetches and shares local URI",
+      rc_d == 0 and pd[0] is not None and pd[0] == pd[1]
+      and len(st_d["image_requests"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
+      (len(st_d["image_requests"]), pd[:2]))
+check("cached poster after fetch cap still resolves while excess uncached is deferred",
+      pd[5] is None and pd[6] == pre_cached,
+      (pd[5], pd[6], pre_cached))
+
+# 3. Slow-drip body aborts at wall-clock deadline (HTTP and HTTPS).
+clear_posters()
+t0 = time.monotonic()
+with jellyfin.PosterBudget(max_fetches=4, budget_sec=0.5) as b_http:
+    res_slow_http = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "slow_body", "t1", budget=b_http)
+dt_http = time.monotonic() - t0
+check("slow-drip HTTP artwork body aborts at wall-clock deadline",
+      res_slow_http is None and dt_http < 1.2,
+      (res_slow_http, round(dt_http, 3)))
+
+t0 = time.monotonic()
+with jellyfin.PosterBudget(max_fetches=4, budget_sec=0.5) as b_https:
+    res_slow_https = jellyfin.fetch_poster("public", f"https://127.0.0.1:{TLS_PORT}", "slow_body", "t1", budget=b_https)
+dt_https = time.monotonic() - t0
+check("slow-drip HTTPS artwork body aborts at wall-clock deadline",
+      res_slow_https is None and dt_https < 1.2,
+      (res_slow_https, round(dt_https, 3)))
+
+# 4. Slowloris header trickle aborts at wall-clock deadline.
+t0 = time.monotonic()
+with jellyfin.PosterBudget(max_fetches=4, budget_sec=0.5) as b_hdr:
+    res_slow_hdr = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "slow_headers", "t1", budget=b_hdr)
+dt_hdr = time.monotonic() - t0
+check("slowloris HTTP header trickle aborts at wall-clock deadline",
+      res_slow_hdr is None and dt_hdr < 1.2,
+      (res_slow_hdr, round(dt_hdr, 3)))
+
+# 5. End-to-end poll with multiple hanging posters publishes status within total deadline
+#    while still returning cached posters.
+clear_posters()
+cached_hang = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "bulk_cached_ok", "t1")
+set_sessions([
+    make_session(0, "hang_0", "t1"),
+    make_session(1, "hang_1", "t1"),
+    make_session(2, "hang_2", "t1"),
+    make_session(3, "hang_3", "t1"),
+    make_session(4, "hang_4", "t1"),
+    make_session(5, "bulk_cached_ok", "t1"),
+])
+t0 = time.monotonic()
+rc_hang, out_hang = run_backend(LAN_CFG)
+dt_hang = time.monotonic() - t0
+st_hang = read_stub_state()
+ph = [s["poster_url"] for s in out_hang["streams"]]
+check("end-to-end poll with 5 slow/hanging posters publishes all streams within total budget",
+      rc_hang == 0 and out_hang["ok"] is True
+      and len(out_hang["streams"]) == 6
+      and dt_hang < jellyfin.ARTWORK_POLL_BUDGET_SEC + 1.5
+      and all(p is None for p in ph[:5])
+      and ph[5] == cached_hang
+      and len(st_hang["image_requests"]) <= jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
+      (round(dt_hang, 3), len(st_hang["image_requests"]), ph))
+
+# 6. One hanging poster times out at per-request cap, leaving room for a fast poster in the same poll.
+clear_posters()
+set_sessions([
+    make_session(0, "hang_one", "t1"),
+    make_session(1, "movie_png", "t1"),
+])
+t0 = time.monotonic()
+rc_mix, out_mix = run_backend(LAN_CFG)
+dt_mix = time.monotonic() - t0
+pm = [s["poster_url"] for s in out_mix["streams"]]
+check("hanging first poster leaves remaining poll budget for a fast second poster",
+      rc_mix == 0 and out_mix["ok"] is True
+      and pm[0] is None
+      and isinstance(pm[1], str) and pm[1].startswith("file:///")
+      and dt_mix < jellyfin.ARTWORK_POLL_BUDGET_SEC + 1.5,
+      (round(dt_mix, 3), pm))
 
 print("QML local-only Image source guard:")
 panel_src = open(os.path.join(PLUGIN, "Panel.qml"), encoding="utf-8").read()
