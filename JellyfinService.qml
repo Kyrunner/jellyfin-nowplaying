@@ -1,6 +1,5 @@
 // Owns the poll and the parsed state. Knows nothing about how it is drawn.
 import QtQuick
-import Quickshell
 import Quickshell.Io
 
 Item {
@@ -30,7 +29,7 @@ Item {
   property int tick: 0
   readonly property int count: streams ? streams.length : 0
   readonly property bool anyTranscoding: {
-    for (var i = 0; i < count; i++) if (streams[i].transcoding) return true
+    for (let i = 0; i < count; i++) if (streams[i].transcoding) return true
     return false
   }
   readonly property string barSummary: {
@@ -48,7 +47,7 @@ Item {
         var raw = this.text ? this.text.trim() : ""
         if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
         try {
-          var d = JSON.parse(raw)
+          let d = JSON.parse(raw)
           svc.ok = !!d.ok
           svc.error = d.error ? String(d.error) : ""
           if (d.ok) {
@@ -79,7 +78,7 @@ Item {
       onStreamFinished: {
         var raw = this.text ? this.text.trim() : ""
         var good = false, msg = "failed"
-        try { var d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
+        try { let d = JSON.parse(raw); good = !!d.ok; msg = d.error || "failed" } catch (e) {}
         svc.actionError = good ? "" : String(msg)
         svc.busyKey = ""
         settle.restart()

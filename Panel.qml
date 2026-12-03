@@ -2,11 +2,9 @@
 // Structure and property names follow jkoestinger.vpn, which is the working
 // reference for Omarchy's bar-widget contract on this machine.
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -15,22 +13,36 @@ Panel {
   ipcTarget: "ky.jellyfin-nowplaying"
   manageIpc: false
 
-  // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
-  // allocated zero width by the bar: it loads, runs, logs nothing fatal, and simply
-  // never appears. Learned from taildrop, the minimal working reference on this box.
-  // Idle -> zero width, which is how "quiet when nobody is watching" is honestly
-  // expressed; a FAULT keeps its width so broken never looks like idle.
-  // Zero width hides the pill. Two ways to have nothing worth showing: a healthy
-  // server with nothing playing, and a poll that has failed but is not yet a
-  // fault — the boot case. A widget still holding streams keeps showing them,
-  // marked stale, rather than vanishing mid-session while one poll is in doubt.
-  implicitWidth: (jf.ok && jf.count === 0)
-                 || (!jf.ok && !jf.faulted && jf.count === 0)
-                 ? 0 : button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // Bar orientation and geometry from PluginBarApi (Panel does not inherit BarWidget).
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: (bar && bar.barSize > 0)
+    ? bar.barSize
+    : (vertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal)
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
+  // allocated zero extent by the bar: it loads, runs, logs nothing fatal, and simply
+  // never appears. Learned from taildrop, the minimal working reference on this box.
+  // Idle -> zero extent along the bar, which is how "quiet when nobody is watching"
+  // is honestly expressed; a FAULT keeps its slot so broken never looks like idle.
+  // Two ways to have nothing worth showing: a healthy server with nothing playing,
+  // and a poll that has failed but is not yet a fault — the boot case. A widget
+  // still holding streams keeps showing them, marked stale, rather than vanishing
+  // mid-session while one poll is in doubt.
+  readonly property bool barButtonShown: !((jf.ok && jf.count === 0)
+                                           || (!jf.ok && !jf.faulted && jf.count === 0))
+
+  // Collapse along the bar's main axis (width on horizontal bars, height on
+  // vertical bars) while keeping the cross-axis matched to root.barSize.
+  implicitWidth: root.vertical
+                 ? root.barSize
+                 : (root.barButtonShown ? button.implicitWidth : 0)
+  implicitHeight: root.vertical
+                  ? (root.barButtonShown ? button.implicitHeight : 0)
+                  : root.barSize
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -57,7 +69,7 @@ Panel {
   // once there is more than an hour left (nobody reads "82:15" as time remaining).
   function fmtLeft(s) {
     if (s >= 3600) {
-      var m = Math.round(s / 60)
+      let m = Math.round(s / 60)
       return Math.floor(m / 60) + "h " + (m % 60) + "m"
     }
     var mm = Math.floor(s / 60), x = s % 60
@@ -72,8 +84,8 @@ Panel {
   BarIconButton {
     id: button
     anchors.fill: parent
-    // A zero-width slot still paints its icon over the neighbours in 4.5.
-    visible: root.implicitWidth > 0
+    // A zero-extent slot still paints its icon over the neighbours in 4.5+.
+    visible: root.barButtonShown
     bar: root.bar
     // The official Jellyfin mark, from dashboard-icons. Replaces a hand-drawn
     // jellyfish-with-play-triangle: the real logo is a rounded triangle, not a
@@ -311,7 +323,7 @@ Panel {
               // progress
               Rectangle {
                 Layout.fillWidth: true
-                height: Style.space(4)
+                Layout.preferredHeight: Style.space(4)
                 radius: height / 2
                 color: Qt.darker(root.foreground, 3.0)
                 Rectangle {
@@ -322,7 +334,7 @@ Panel {
                          ? parent.width * Math.min(1, root.livePos(modelData) / modelData.duration_sec)
                          : 0
                   // Match the 1 Hz tick so the bar creeps instead of stepping.
-                  Behavior on width { NumberAnimation { duration: 900; easing.type: Easing.Linear } }
+                  Behavior on width { NumberAnimation { duration: Style.duration(900); easing.type: Easing.Linear } }
                 }
               }
               Text {
