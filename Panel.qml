@@ -225,30 +225,31 @@ Panel {
               Layout.fillWidth: true
               spacing: Style.space(10)
 
-              // Series poster for episodes, the item's own for films — chosen by the
-              // backend, which is where Jellyfin knowledge lives. Absent for content
-              // with no artwork (some music, some live), and the thumbnail collapses
-              // to zero width rather than showing a broken-image box.
+              // Series poster for episodes, the item's own for films — fetched and
+              // validated by the backend through its byte-limited transport and cached
+              // as a local file under the state directory. Only local file:/// URIs
+              // are accepted here, so Qt Image never opens a network connection or
+              // buffers an unbounded remote response. Absent for content with no
+              // artwork (some music, some live), and the thumbnail collapses to zero
+              // width rather than showing a broken-image box.
               //
-              // Jellyfin serves these unauthenticated, so no credential rides in the
-              // URL. asynchronous:true keeps a slow server from stalling the panel's
-              // first paint; the layout is already sized, so nothing reflows when it
-              // lands.
-              // Structure copied verbatim from ky.seerr-requests, which is the working
-              // reference for a remote Image in this shell. Do NOT gate `visible` on
-              // `status === Image.Ready`: an Image that starts invisible at zero layout
-              // width never gets driven to load, so the status it is waiting for never
-              // arrives and the poster silently never appears.
+              // Do NOT gate `visible` on `status === Image.Ready`: an Image that starts
+              // invisible at zero layout width never gets driven to load, so the status
+              // it is waiting for never arrives and the poster silently never appears.
               Image {
+                readonly property string localPoster: (typeof modelData.poster_url === "string"
+                                                       && modelData.poster_url.startsWith("file:///"))
+                                                      ? modelData.poster_url : ""
                 Layout.alignment: Qt.AlignTop
-                visible: !!modelData.poster_url
-                source: modelData.poster_url || ""
-                sourceSize.width: Style.space(120)  // 2x the slot: stays crisp on HiDPI
+                visible: localPoster !== ""
+                source: localPoster
+                sourceSize.width: Style.space(120)   // 2x the slot: stays crisp on HiDPI
+                sourceSize.height: Style.space(180)
                 Layout.preferredWidth: Style.space(60)
                 Layout.preferredHeight: Style.space(90)   // posters are 2:3
                 fillMode: Image.PreserveAspectFit
                 smooth: true
-                asynchronous: true                  // never let a slow server stall the panel
+                asynchronous: true
               }
 
               ColumnLayout {

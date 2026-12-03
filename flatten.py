@@ -5,17 +5,21 @@ Separate from backend.sh on purpose: a bash heredoc and piped stdin cannot
 coexist — the heredoc wins and python parses its own source instead of the
 response. Also makes the transform testable on its own with a saved fixture.
 """
-import json,sys
+import json
+import sys
+
+import jellyfin
 
 # argv[1] = Jellyfin base URL, so the link is built where Jellyfin knowledge already
 # lives (this script) rather than in QML. Jellyfin 10.11 route: /web/#/details?id=…
 BASE = (sys.argv[1].rstrip('/') if len(sys.argv) > 1 else '')
-# argv[2] = the API endpoint (LAN). Posters are fetched by QML's Image directly, and
-# they should not cross the public edge to do it. Falls back to BASE when unset so an
-# older backend.sh keeps working.
+# argv[2] = the API endpoint that answered /Sessions. Posters are fetched here through
+# jellyfin.py's byte-limited, validated transport and handed to QML as verified local
+# file:// URIs, so Qt Image never performs an unbounded network fetch. Falls back to
+# BASE when unset so an older backend.sh keeps working.
 API_BASE = (sys.argv[2].rstrip('/') if len(sys.argv) > 2 and sys.argv[2] else BASE)
-# argv[3] = which endpoint answered ("lan" / "public"), reported so the popup can
-# say when it is reaching Jellyfin from outside the LAN.
+# argv[3] = which endpoint answered ("lan" / "public"), used both for transport
+# policy enforcement and so the popup can say when it is reaching Jellyfin remotely.
 ENDPOINT = (sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "lan")
 
 # 180px tall is ~2x the rendered thumbnail on a HiDPI bar. Asking Jellyfin to resize
@@ -24,39 +28,45 @@ ENDPOINT = (sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else "lan")
 POSTER_MAX_HEIGHT = 180
 
 
-def poster_url(npi):
-    """Series poster for an episode, the item's own Primary otherwise.
+def poster_target(npi):
+    """Return (item_id, tag) for the poster to fetch, or (None, None).
 
-    A series poster is what "poster artwork" means for TV: tall, recognisable, and
-    identical across a season. An episode's own Primary is a still frame from that
-    episode -- often a dark or ambiguous one -- so it is only used when there is no
-    series behind it.
-
-    No credential is attached. Jellyfin serves /Items/<id>/Images/* unauthenticated,
-    which is what makes it safe to hand this straight to QML's Image; adding an
-    api_key here would put a working token into QML and into anything logging it.
-
-    The `tag` is the image's content hash. Without it a changed poster keeps serving
-    from cache; with it the URL changes when the artwork does.
+    Series poster for an episode, the item's own Primary otherwise. A series poster
+    is what "poster artwork" means for TV: tall, recognisable, and identical across a
+    season. An episode's own Primary is a still frame from that episode -- often a
+    dark or ambiguous one -- so it is only used when there is no series behind it.
     """
-    if not API_BASE:
-        return None
-
     series_id = npi.get("SeriesId")
     series_tag = npi.get("SeriesPrimaryImageTag")
     if npi.get("Type") == "Episode" and series_id and series_tag:
-        return (f"{API_BASE}/Items/{series_id}/Images/Primary"
-                f"?tag={series_tag}&maxHeight={POSTER_MAX_HEIGHT}")
+        return series_id, series_tag
 
     item_id = npi.get("Id")
     own_tag = (npi.get("ImageTags") or {}).get("Primary")
     if item_id and own_tag:
-        return (f"{API_BASE}/Items/{item_id}/Images/Primary"
-                f"?tag={own_tag}&maxHeight={POSTER_MAX_HEIGHT}")
+        return item_id, own_tag
 
     # Music and some live content genuinely have no artwork. The panel hides the
     # thumbnail rather than showing a broken-image box.
-    return None
+    return None, None
+
+
+def poster_url(npi):
+    """Fetch and validate poster artwork locally, returning a file:/// URI or None.
+
+    No credential is attached to the request; the fetch goes through jellyfin.py's
+    byte-limited, redirect-refusing, private-boundary transport, validates the
+    raster image header/dimensions, and caches it under the state directory keyed
+    by the image's content `tag`.
+    """
+    if not API_BASE:
+        return None
+    item_id, tag = poster_target(npi)
+    if not item_id or not tag:
+        return None
+    return jellyfin.fetch_poster(
+        ENDPOINT, API_BASE, item_id, tag, max_height=POSTER_MAX_HEIGHT
+    )
 try:
     sessions=json.load(sys.stdin)
     if not isinstance(sessions,list): raise ValueError

@@ -62,7 +62,8 @@ OUT=$(python3 "$DIR/jellyfin.py" sessions) || { printf '%s\n' "$OUT"; exit 1; }
 JSON=$(printf '%s\n' "$OUT" | sed '1,2d')
 
 # Two bases, deliberately: WEB_BASE builds the click-through link that has to work
-# from anywhere, API_BASE builds the poster link. At home that is the LAN address,
+# from anywhere, API_BASE is where flatten.py fetches and validates poster artwork
+# through jellyfin.py's byte-limited transport. At home that is the LAN address,
 # so artwork never crosses the public edge to be displayed on the couch; away from
 # home it is the public one, which is the only place a poster can load from.
 printf '%s' "$JSON" | python3 "$DIR/flatten.py" "$WEB_BASE" "$API_BASE" "$ENDPOINT" || fail "bad response"

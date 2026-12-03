@@ -33,7 +33,7 @@ with the API key from that file. Nothing is sent anywhere else.
 
 | When | Request | Effect |
 |------|---------|--------|
-| Every poll | `GET /Sessions`; poster images (`GET /Items/<id>/Images/Primary`, fetched without the key) | Read only. |
+| Every poll | `GET /Sessions`; poster images (`GET /Items/<id>/Images/Primary`, fetched without the key, byte-limited and validated locally) | Read only. |
 | Play/pause, stop, next, previous | `POST /Sessions/<id>/Playing/<PlayPause\|Stop\|NextTrack\|PreviousTrack>` | **Write.** Changes playback on that client. |
 | −30s / +30s | `GET /Sessions`, then `POST /Sessions/<id>/Playing/Seek` | **Write.** Moves the playback position. |
 | Volume down / up, mute | `POST /Sessions/<id>/Command/<VolumeDown\|VolumeUp\|ToggleMute>` | **Write.** Changes volume or mute on that client. |
@@ -117,12 +117,13 @@ Expected shapes:
 `bad config` and `auth failed` are kept strictly apart. A config mistake reported as an auth failure sends you
 to Dashboard → API Keys, where everything looks correct, while the real fault goes unnamed.
 
-The four suites run with no server and no credentials:
+The five suites run with no server and no credentials:
 
 ```bash
 node Readiness.test.js          # the grace-window decision table
 bash backend-config.test.sh     # config parsing, against a stub Jellyfin on localhost
 bash state-write-safety.test.sh # what the state writes refuse to follow
+bash poster-fetch.test.sh       # byte-limited artwork fetch, image validation and local-only QML Image
 bash plain-text.test.sh         # every Text in every .qml renders as plain text
 ```
 
@@ -138,8 +139,8 @@ install. Nothing else is pulled in, and the plugin writes nothing outside its ow
 #    from bar.layout.right in ~/.config/omarchy/shell.json
 # 2. Drop the plugin
 rm -rf ~/.config/omarchy/plugins/ky.jellyfin-nowplaying
-# 3. Drop the config (this is the only file the plugin creates outside its own directory)
-rm -rf ~/.config/omarchy-jellyfin
+# 3. Drop the config and local state/poster cache
+rm -rf ~/.config/omarchy-jellyfin ~/.local/state/omarchy-jellyfin
 # 4. Reload the bar
 omarchy-restart-shell
 ```
@@ -161,6 +162,7 @@ one-click action with no side effects.
 | `control.py` | One command to one session. Separate route for transport vs general commands |
 | `backend-config.test.sh` | `bash backend-config.test.sh` — config parsing against a stub server |
 | `state-write-safety.test.sh` | `bash state-write-safety.test.sh` — state writes never follow a planted symlink and refuse a state directory others can write |
+| `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — artwork is fetched through the byte-limited validated transport, checked as a real raster image, cached safely, and loaded in QML only via `file:///` |
 | `plain-text.test.sh` | `bash plain-text.test.sh` — every Text element in every `.qml` sets `textFormat: Text.PlainText`, so server-supplied strings are never read as markup |
 | `jellyfin.png` / `.svg` | Bar icon and popup header mark |
 
@@ -226,18 +228,24 @@ film. A series poster is what "poster artwork" means for TV — tall, recognisab
 season — whereas an episode's own `Primary` is a still frame from that episode, often a dark or
 ambiguous one. Content with no artwork simply shows no thumbnail.
 
-Two decisions worth keeping:
+Three decisions worth keeping:
 
-- **No credential is attached to the image URL.** Jellyfin serves `/Items/<id>/Images/*`
-  unauthenticated, which is what makes it safe to hand the URL straight to QML's `Image`. Appending
-  `api_key=` would work too, and would put a live token into QML and into anything that logs it.
+- **Fetched and validated by the backend, never loaded directly by Qt `Image`.** `flatten.py` downloads
+  artwork through `jellyfin.py`'s hardened transport (private/loopback boundary on plain HTTP, HTTPS
+  required on `public_url`, redirects refused), capped at **1 MiB** per response. Each download is checked
+  for valid raster format headers and bounded pixel dimensions (JPEG, PNG, WebP, or GIF only — SVG and
+  malformed payloads are rejected), written atomically under `~/.local/state/omarchy-jellyfin/posters/`
+  using the same symlink-safe descriptor checks as `endpoint.json` (bounded to 32 cached files), and
+  handed to QML as a local `file:///` URI. `Panel.qml` refuses any non-`file:///` source.
+- **No credential is attached to the image request.** Jellyfin serves `/Items/<id>/Images/*`
+  unauthenticated, so the API token never leaves the authenticated `/Sessions` and control requests.
 - **Posters load over the API address that answered, not `web_base`.** `backend.sh` passes both: `web_base` builds
-  the click-through link that must work from anywhere, `url` builds the poster link. Otherwise every
+  the click-through link that must work from anywhere, `API_BASE` is where artwork is fetched from. Otherwise every
   poll would drag artwork through the public edge to display it at home.
 
 `maxHeight=180` makes Jellyfin serve a ~20KB scaled copy instead of the full-size original, and it
-caches the scaled version after the first request. The image `tag` is in the URL so a changed poster
-busts the cache.
+caches the scaled version after the first request. The image `tag` is part of the local cache key so a
+changed poster busts the cache.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers, but keeps serving a cached compile of the QML — the edit appears to do

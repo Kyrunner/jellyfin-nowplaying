@@ -16,17 +16,22 @@ The token is read from the config file path, never taken from argv, so it stays
 out of `ps`.
 """
 
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import pathlib
+import re
 import socket
 import stat
+import struct
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 CONFIG = os.environ.get("OMARCHY_JELLYFIN_CONFIG") or os.path.expanduser(
     "~/.config/omarchy-jellyfin/config.json"
@@ -42,10 +47,30 @@ ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 PUBLIC_STICKY_SEC = 600
 LAN_TIMEOUT = 2.5
 PUBLIC_TIMEOUT = 10
+ARTWORK_PUBLIC_TIMEOUT = 5
 
 # A reply is read up to this many bytes and no further. /Sessions for a busy
 # server is tens of KB; anything past this is not Jellyfin answering us.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+# Poster thumbnails are requested at maxHeight=180 (~10-40 KB). Cap both the
+# network transfer and the decoded image dimensions so a misbehaving server
+# cannot exhaust memory or disk, and bound the on-disk poster cache.
+MAX_ARTWORK_BYTES = 1 * 1024 * 1024
+MAX_IMAGE_DIM = 4096
+MAX_IMAGE_PIXELS = 8 * 1024 * 1024
+MAX_CACHED_POSTERS = 32
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_IMAGE_EXTS = ("jpg", "png", "webp", "gif")
+_ALLOWED_IMAGE_CTYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "application/octet-stream",
+})
 
 
 class AuthError(Exception):
@@ -174,7 +199,7 @@ def _validate_url(which, url):
         raise EndpointRefused(
             "public_url must be https" if which == "public" else _HTTP_PRIVATE_MSG
         )
-    if which == "public" and parts.scheme != "https":
+    if which != "lan" and parts.scheme != "https":
         raise EndpointRefused("public_url must be https")
     if parts.scheme == "http":
         try:
@@ -338,6 +363,344 @@ def _save_json(path, data):
                 except OSError:
                     pass
             os.close(dfd)
+
+
+def _valid_dims(width, height):
+    return (
+        1 <= width <= MAX_IMAGE_DIM
+        and 1 <= height <= MAX_IMAGE_DIM
+        and (width * height) <= MAX_IMAGE_PIXELS
+    )
+
+
+def _validate_png(data):
+    n = len(data)
+    if n < 45 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    dims = None
+    saw_idat = False
+    saw_iend = False
+    while pos + 12 <= n:
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk_end = pos + 12 + length
+        if chunk_end > n:
+            return None
+        chunk_data = data[pos + 8 : pos + 8 + length]
+        crc = struct.unpack(">I", data[pos + 8 + length : chunk_end])[0]
+        if pos == 8:
+            if ctype != b"IHDR" or length != 13:
+                return None
+            if (zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF) != crc:
+                return None
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+            if (
+                comp != 0
+                or filt != 0
+                or interlace not in (0, 1)
+                or color_type not in (0, 2, 3, 4, 6)
+                or bit_depth not in (1, 2, 4, 8, 16)
+                or not _valid_dims(width, height)
+            ):
+                return None
+            dims = (width, height)
+        elif ctype == b"IDAT":
+            saw_idat = True
+        elif ctype == b"IEND":
+            if length != 0 or (zlib.crc32(ctype) & 0xFFFFFFFF) != crc:
+                return None
+            saw_iend = True
+            pos = chunk_end
+            break
+        pos = chunk_end
+    if dims is None or not saw_idat or not saw_iend or pos != n:
+        return None
+    return "png"
+
+
+def _validate_jpeg(data):
+    n = len(data)
+    if n < 4 or data[:2] != b"\xff\xd8":
+        return None
+    trimmed = data.rstrip(b"\x00")
+    if len(trimmed) < 4 or not trimmed.endswith(b"\xff\xd9"):
+        return None
+    pos = 2
+    dims = None
+    saw_sos = False
+    while pos < n:
+        if data[pos] != 0xFF:
+            return None
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return None
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:
+            break
+        if marker in (0x00, 0x01, 0xD8) or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            return None
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCF):
+            if seg_len < 7:
+                return None
+            height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+            dims = (width, height)
+        if marker == 0xDA:
+            saw_sos = True
+            break
+        pos += seg_len
+    if not saw_sos or dims is None or not _valid_dims(*dims):
+        return None
+    return "jpg"
+
+
+def _validate_webp(data):
+    n = len(data)
+    if n < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size < 12 or riff_size + 8 > n:
+        return None
+    chunk_id = data[12:16]
+    chunk_size = struct.unpack("<I", data[16:20])[0]
+    if 20 + chunk_size > riff_size + 8:
+        return None
+    if chunk_id == b"VP8 ":
+        if chunk_size < 10 or (data[20] & 1) != 0 or data[23:26] != b"\x9d\x01\x2a":
+            return None
+        width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+        height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+    elif chunk_id == b"VP8L":
+        if chunk_size < 5 or data[20] != 0x2F:
+            return None
+        bits = struct.unpack("<I", data[21:25])[0]
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+    elif chunk_id == b"VP8X":
+        if chunk_size < 10:
+            return None
+        width = (data[24] | (data[25] << 8) | (data[26] << 16)) + 1
+        height = (data[27] | (data[28] << 8) | (data[29] << 16)) + 1
+    else:
+        return None
+    if not _valid_dims(width, height):
+        return None
+    return "webp"
+
+
+def _validate_gif(data):
+    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return None
+    if data[-1:] != b"\x3b":
+        return None
+    width, height = struct.unpack("<HH", data[6:10])
+    if not _valid_dims(width, height):
+        return None
+    return "gif"
+
+
+def validate_image(data):
+    """Return canonical image extension ('jpg', 'png', 'webp', 'gif') if data is a
+    structurally valid raster image within size and dimension limits, else None."""
+    if not isinstance(data, (bytes, bytearray)) or not (0 < len(data) <= MAX_ARTWORK_BYTES):
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return _validate_png(data)
+    if data[:2] == b"\xff\xd8":
+        return _validate_jpeg(data)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return _validate_webp(data)
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return _validate_gif(data)
+    return None
+
+
+def _posters_dir_fd():
+    """Descriptor and absolute path for the verified local poster cache directory."""
+    sfd = _state_dir_fd()
+    pfd = None
+    try:
+        pfd = _open_dir_at(sfd, "posters", create=True)
+        st = os.fstat(pfd)
+        if st.st_uid != os.getuid():
+            raise PermissionError("posters directory is not ours")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError("posters directory is writable by others")
+        posters_dir = os.path.join(os.path.abspath(STATE_DIR), "posters")
+        return pfd, posters_dir
+    except Exception:
+        if pfd is not None:
+            os.close(pfd)
+        raise
+    finally:
+        os.close(sfd)
+
+
+def _read_cached_poster(pfd, posters_dir, key):
+    for ext in _IMAGE_EXTS:
+        fname = "%s.%s" % (key, ext)
+        fd = None
+        try:
+            fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_size <= 0
+                or st.st_size > MAX_ARTWORK_BYTES
+            ):
+                os.close(fd)
+                fd = None
+                continue
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                data = f.read(MAX_ARTWORK_BYTES + 1)
+                if len(data) <= MAX_ARTWORK_BYTES and validate_image(data) == ext:
+                    try:
+                        os.utime(f.fileno())
+                    except OSError:
+                        pass
+                    return pathlib.Path(posters_dir, fname).as_uri()
+            try:
+                os.unlink(fname, dir_fd=pfd)
+            except OSError:
+                pass
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if fd is not None:
+                os.close(fd)
+            continue
+    return None
+
+
+def _prune_posters(pfd, keep_name):
+    """Keep at most MAX_CACHED_POSTERS regular poster files in pfd."""
+    try:
+        entries = []
+        for name in os.listdir(pfd):
+            if name == keep_name or name.startswith("."):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                entries.append((st.st_mtime, name))
+        excess = len(entries) + 1 - MAX_CACHED_POSTERS
+        if excess > 0:
+            entries.sort()
+            for _, name in entries[:excess]:
+                try:
+                    os.unlink(name, dir_fd=pfd)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _fetch_artwork_bytes(which, url):
+    _validate_url(which, url)
+    timeout = LAN_TIMEOUT if which == "lan" else ARTWORK_PUBLIC_TIMEOUT
+    # No Authorization header: Jellyfin serves /Items/<id>/Images/* unauthenticated,
+    # and the token must never leave the authenticated API requests.
+    req = urllib.request.Request(url, method="GET")
+    with _OPENER.open(req, timeout=timeout) as r:
+        if r.geturl() != url:
+            raise EndpointRefused("redirected")
+        ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype and ctype not in _ALLOWED_IMAGE_CTYPES:
+            raise EndpointRefused("unexpected artwork content-type")
+        clen = r.headers.get("Content-Length")
+        if clen is not None:
+            try:
+                if int(clen.strip()) > MAX_ARTWORK_BYTES:
+                    raise EndpointRefused("artwork too large")
+            except ValueError:
+                pass
+        chunks = []
+        total = 0
+        while total <= MAX_ARTWORK_BYTES:
+            chunk = r.read(min(65536, MAX_ARTWORK_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total == 0 or total > MAX_ARTWORK_BYTES:
+            raise EndpointRefused(
+                "artwork too large" if total > MAX_ARTWORK_BYTES else "empty artwork"
+            )
+        return b"".join(chunks)
+
+
+def fetch_poster(which, base, item_id, tag, max_height=180):
+    """Fetch a poster through the byte-limited, validated transport and return a
+    local file:// URI to the verified image, or None if unavailable or rejected."""
+    if not base or not isinstance(item_id, str) or not isinstance(tag, str):
+        return None
+    if not _SAFE_ID_RE.fullmatch(item_id) or not _SAFE_ID_RE.fullmatch(tag):
+        return None
+    try:
+        mh = int(max_height)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= mh <= MAX_IMAGE_DIM):
+        return None
+
+    url = "%s/Items/%s/Images/Primary?tag=%s&maxHeight=%d" % (
+        base.rstrip("/"), item_id, tag, mh
+    )
+    try:
+        _validate_url(which, url)
+    except EndpointRefused:
+        return None
+
+    key = hashlib.sha256(("%s\0%s\0%d" % (item_id, tag, mh)).encode("utf-8")).hexdigest()[:32]
+    pfd = None
+    tmp = None
+    try:
+        pfd, posters_dir = _posters_dir_fd()
+        cached = _read_cached_poster(pfd, posters_dir, key)
+        if cached:
+            return cached
+
+        data = _fetch_artwork_bytes(which, url)
+        ext = validate_image(data)
+        if not ext:
+            return None
+
+        fname = "%s.%s" % (key, ext)
+        tmp = ".%s.%s.tmp" % (fname, os.urandom(8).hex())
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pfd
+        )
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, fname, src_dir_fd=pfd, dst_dir_fd=pfd)
+        tmp = None
+        _prune_posters(pfd, fname)
+        return pathlib.Path(posters_dir, fname).as_uri()
+    except Exception:
+        return None
+    finally:
+        if pfd is not None:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp, dir_fd=pfd)
+                except OSError:
+                    pass
+            os.close(pfd)
 
 
 def _call(which, base, token, path, method, timeout):
