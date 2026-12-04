@@ -54,7 +54,10 @@ def load_config():
 
 def post(cfg, path):
     # Same primary-then-public road as the poll, so a button pressed away from
-    # home reaches the same Jellyfin the popup is showing.
+    # home reaches the same Jellyfin the popup is showing. jellyfin.request()
+    # only fails over non-idempotent POSTs if the first endpoint fails before
+    # any HTTP request bytes are sent, so a lost response never retries on the
+    # alternate endpoint and cannot double-skip or double-toggle.
     jellyfin.request(cfg, path, method="POST")
 
 

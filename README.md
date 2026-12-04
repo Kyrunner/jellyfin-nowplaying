@@ -89,7 +89,9 @@ omarchy-restart-shell
   before any token is sent. Ambient HTTP/HTTPS proxies and HTTP redirects are refused, and `/Sessions` replies
   over 4 MiB are rejected. `public_url` defaults to `web_base`; set it to `""` to disable fallback. After a
   fallback it stays on the public endpoint for 10 minutes before re-probing `url` in a single non-recursive pass.
-  The popup shows `remote` while on that path. A wrong token or refused endpoint never fails over.
+  The popup shows `remote` while on that path. A wrong token or refused endpoint never fails over, and control
+  `POST` commands never retry on the alternate endpoint once request bytes have been sent (preventing duplicate
+  skips or toggles when both URLs reach the same server).
 - **Bounded deadlines at every layer.** DNS resolution, TCP connect, non-blocking TLS handshakes, and HTTP
   header/body reads all share monotonic wall-clock deadlines inside `jellyfin.py`. `backend.sh` wraps every
   worker (`config`, `sessions`, `flatten`, `control`, `artwork`) with `timeout -k 2`, and `JellyfinService.qml`
@@ -226,6 +228,11 @@ buttons sit per-stream rather than once at the bottom.
 - **Commands never report their own result.** The next poll is the authority — a pause the client
   refused must not render as paused just because it was asked for. The confirming poll is deferred
   400ms, because the client ACKs through Jellyfin before it has applied anything.
+- **No post-send failover on control `POST`s.** A control command only fails over to the alternate
+  endpoint if the first endpoint fails before any HTTP request bytes are sent (DNS, TCP connect, or
+  TLS handshake). If the connection drops, times out, or returns an HTTP error after the `POST` is
+  sent, the error is reported without retrying the alternate URL so one click cannot skip two tracks
+  or toggle a setting twice.
 
 ```bash
 ./backend.sh control <session_id> playpause   # next previous stop back30 fwd30 volup voldown mute

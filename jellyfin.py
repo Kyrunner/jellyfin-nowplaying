@@ -80,6 +80,7 @@ MAX_CACHED_POSTERS = 32
 STALE_TMP_AGE_SEC = 60
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SAFE_RETRY_METHODS = frozenset({"GET", "HEAD"})
 _IMAGE_EXTS = ("jpg", "png", "webp", "gif")
 _ALLOWED_IMAGE_CTYPES = frozenset({
     "image/jpeg",
@@ -238,9 +239,10 @@ class _DeadlineSocket:
     send, recv, and makefile() read so slowloris headers or slow-drip bodies
     cannot reset a per-read socket timeout indefinitely."""
 
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline, tx_state=None):
         self._sock = sock
         self._deadline = deadline
+        self._tx_state = tx_state
         self._io_refs = 0
         self._closed = False
 
@@ -263,6 +265,8 @@ class _DeadlineSocket:
 
     def send(self, data, flags=0):
         self._arm()
+        if self._tx_state is not None:
+            self._tx_state["sent"] = True
         return self._sock.send(data, flags) if flags else self._sock.send(data)
 
     def sendall(self, data, flags=0):
@@ -320,6 +324,19 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
     """
 
     _deadline = None
+    _tx_state = None
+
+    def send(self, data):
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        if self._deadline is not None:
+            _remaining(self._deadline)
+        if self._tx_state is not None:
+            self._tx_state["sent"] = True
+        return super().send(data)
 
     def connect(self):
         if self._tunnel_host:
@@ -346,7 +363,7 @@ class _LoopbackHTTPConnection(http.client.HTTPConnection):
                 except OSError:
                     pass
                 self.sock = (
-                    _DeadlineSocket(sock, self._deadline)
+                    _DeadlineSocket(sock, self._deadline, self._tx_state)
                     if self._deadline is not None
                     else sock
                 )
@@ -371,6 +388,19 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     connect, non-blocking TLS handshake, and all reads/writes."""
 
     _deadline = None
+    _tx_state = None
+
+    def send(self, data):
+        if self.sock is None:
+            if self.auto_open:
+                self.connect()
+            else:
+                raise http.client.NotConnected()
+        if self._deadline is not None:
+            _remaining(self._deadline)
+        if self._tx_state is not None:
+            self._tx_state["sent"] = True
+        return super().send(data)
 
     def connect(self):
         if self._tunnel_host:
@@ -430,7 +460,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
                         if not w:
                             raise TimeoutError("tls handshake deadline exceeded")
                 tls_sock.settimeout(_remaining(deadline))
-                self.sock = _DeadlineSocket(tls_sock, deadline)
+                self.sock = _DeadlineSocket(tls_sock, deadline, self._tx_state)
             else:
                 tls_sock.do_handshake()
                 self.sock = tls_sock
@@ -453,16 +483,18 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _deadline_opener(deadline):
+def _deadline_opener(deadline, tx_state=None):
     """Build a urllib opener whose HTTP and HTTPS connections enforce the
     loopback-only plain-HTTP boundary, refuse redirects, reject ambient proxies,
     and abort DNS/TCP/TLS/IO once monotonic `deadline` has elapsed."""
 
     class _HTTPConn(_LoopbackHTTPConnection):
         _deadline = deadline
+        _tx_state = tx_state
 
     class _HTTPSConn(_DeadlineHTTPSConnection):
         _deadline = deadline
+        _tx_state = tx_state
 
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req):
@@ -1697,7 +1729,7 @@ def fetch_posters_batch(
     return {"ok": True, "error": None, "posters": posters, "failed": failed}
 
 
-def _call(which, base, token, path, method, timeout):
+def _call(which, base, token, path, method, timeout, tx_state=None):
     url = base + path
     # `public_url` must always be HTTPS. Plain HTTP is allowed ONLY for
     # loopback addresses, enforced here for literal IPs and on the socket in
@@ -1712,7 +1744,7 @@ def _call(which, base, token, path, method, timeout):
         method=method,
     )
     try:
-        with _deadline_opener(deadline).open(req, timeout=rem) as r:
+        with _deadline_opener(deadline, tx_state=tx_state).open(req, timeout=rem) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
             status = getattr(r, "status", None)
@@ -1768,6 +1800,13 @@ def request(cfg, path, method="GET"):
     per poll: with no memory, every poll away from home would pay the primary
     timeout before falling back. Iteration is strictly non-recursive over at most
     two unique endpoints so an unwritable endpoint.json can never loop.
+
+    Non-idempotent methods (anything other than GET/HEAD, such as control POSTs)
+    only fail over when the first endpoint fails before any HTTP request bytes
+    are transmitted (DNS, TCP connect, or TLS handshake). Once request bytes
+    have been handed to the socket, a lost response, timeout, or HTTP error is
+    raised without retrying on the alternate endpoint so one click cannot
+    trigger a playback command twice on the same server.
     """
     global _chosen
     if _chosen:
@@ -1798,10 +1837,12 @@ def request(cfg, path, method="GET"):
         if public and public != lan:
             order.append(("public", public, PUBLIC_TIMEOUT))
 
+    safe_after_send = isinstance(method, str) and method.upper() in _SAFE_RETRY_METHODS
     last = None
     for which, base, tmo in order:
+        tx_state = {"sent": False}
         try:
-            result = _call(which, base, cfg["token"], path, method, tmo)
+            result = _call(which, base, cfg["token"], path, method, tmo, tx_state=tx_state)
             _chosen = (which, base, tmo)
             if which != prev_which or (which == "public" and not fresh):
                 _save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
@@ -1809,6 +1850,8 @@ def request(cfg, path, method="GET"):
         except (AuthError, EndpointRefused):
             raise
         except Exception as e:
+            if not safe_after_send and (tx_state["sent"] or isinstance(e, urllib.error.HTTPError)):
+                raise
             last = e
 
     if on_public:

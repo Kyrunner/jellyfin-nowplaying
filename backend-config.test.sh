@@ -462,6 +462,199 @@ else
   fail=$((fail + 1)); echo "  FAIL  DNS/TLS deadlines, failover, or flatten hardening check failed"
 fi
 
+if python3 - "$PLUGIN" "$PORT" "$TLS_PORT" "$STALL_TLS_PORT" "$GOOD_TOKEN" "$WORK" <<'PY'
+import http.server, io, json, os, socket, ssl, sys, threading, time
+from contextlib import redirect_stdout
+plugin, _port, _tls_port, stall_tls_port, token, work = sys.argv[1:7]
+stall_tls_port = int(stall_tls_port)
+sys.path.insert(0, plugin)
+import jellyfin, control
+
+cert_path = os.path.join(work, "cert.pem")
+key_path = os.path.join(work, "key.pem")
+
+def start_server(mode_ref, hits, tls=False):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _handle(self, method):
+            hits.append((method, self.path))
+            mode = mode_ref[0]
+            if mode == "drop":
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
+            if mode == "stall":
+                time.sleep(1.5)
+                return
+            if mode == "ok":
+                if method == "GET":
+                    body = b"[]"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                return
+            if isinstance(mode, int):
+                self.send_response(mode)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        def do_GET(self):
+            self._handle("GET")
+
+        def do_POST(self):
+            self._handle("POST")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert_path, key_path)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+lan_mode = ["ok"]
+pub_mode = ["ok"]
+lan_hits = []
+pub_hits = []
+lan_srv, lan_port = start_server(lan_mode, lan_hits, tls=False)
+pub_srv, pub_port = start_server(pub_mode, pub_hits, tls=True)
+
+cfg_path = os.path.join(work, "post-failover-cfg.json")
+state_root = os.path.join(work, "post-failover-state")
+ep_file = os.path.join(state_root, "endpoint.json")
+os.makedirs(state_root, mode=0o700, exist_ok=True)
+
+orig_config = jellyfin.CONFIG
+orig_state_dir = jellyfin.STATE_DIR
+orig_ep_file = jellyfin.ENDPOINT_FILE
+orig_lan_tmo = jellyfin.LAN_TIMEOUT
+orig_pub_tmo = jellyfin.PUBLIC_TIMEOUT
+orig_chosen = jellyfin._chosen
+
+def run_control(cfg_dict, args, ep_state=None):
+    with open(cfg_path, "w") as f:
+        json.dump(cfg_dict, f)
+    if ep_state is None:
+        if os.path.exists(ep_file):
+            os.unlink(ep_file)
+    else:
+        with open(ep_file, "w") as f:
+            json.dump(ep_state, f)
+    jellyfin._chosen = None
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = control.main(args)
+    return rc, json.loads(buf.getvalue())
+
+try:
+    jellyfin.CONFIG = cfg_path
+    jellyfin.STATE_DIR = state_root
+    jellyfin.ENDPOINT_FILE = ep_file
+    jellyfin.LAN_TIMEOUT = 0.35
+    jellyfin.PUBLIC_TIMEOUT = 0.6
+
+    both_cfg = {
+        "url": "http://127.0.0.1:%d" % lan_port,
+        "public_url": "https://127.0.0.1:%d" % pub_port,
+        "token": token,
+    }
+
+    # 1. Dropped response after POST on primary must NOT retry on public (PLAYING route).
+    lan_mode[0] = "drop"; pub_mode[0] = "ok"; lan_hits.clear(); pub_hits.clear()
+    rc, out = run_control(both_cfg, ["sess1", "next"])
+    assert rc == 1 and out["ok"] is False, "expected failure on dropped POST: %r" % (out,)
+    assert len(lan_hits) == 1 and lan_hits[0] == ("POST", "/Sessions/sess1/Playing/NextTrack"), lan_hits
+    assert len(pub_hits) == 0, "POST retried on public after lost response! %r" % (pub_hits,)
+
+    # 2. Dropped response after POST on primary must NOT retry on public (COMMAND route).
+    lan_mode[0] = "drop"; pub_mode[0] = "ok"; lan_hits.clear(); pub_hits.clear()
+    rc, out = run_control(both_cfg, ["sess1", "mute"])
+    assert rc == 1 and out["ok"] is False, "expected failure on dropped COMMAND POST: %r" % (out,)
+    assert len(lan_hits) == 1 and lan_hits[0] == ("POST", "/Sessions/sess1/Command/ToggleMute"), lan_hits
+    assert len(pub_hits) == 0, "COMMAND POST retried on public after lost response! %r" % (pub_hits,)
+
+    # 3. Response timeout after POST on primary must NOT retry on public.
+    lan_mode[0] = "stall"; pub_mode[0] = "ok"; lan_hits.clear(); pub_hits.clear()
+    rc, out = run_control(both_cfg, ["sess1", "playpause"])
+    assert rc == 1 and out == {"ok": False, "error": "timed out"}, "expected timed out: %r" % (out,)
+    assert len(lan_hits) == 1 and lan_hits[0] == ("POST", "/Sessions/sess1/Playing/PlayPause"), lan_hits
+    assert len(pub_hits) == 0, "POST retried on public after response timeout! %r" % (pub_hits,)
+
+    # 4. HTTP 502 and 404 after POST on primary must NOT retry on public.
+    for code, want_err in ((502, "http 502"), (404, "that session is gone")):
+        lan_mode[0] = code; pub_mode[0] = "ok"; lan_hits.clear(); pub_hits.clear()
+        rc, out = run_control(both_cfg, ["sess1", "next"])
+        assert rc == 1 and out == {"ok": False, "error": want_err}, (code, out)
+        assert len(lan_hits) == 1, (code, lan_hits)
+        assert len(pub_hits) == 0, "POST retried on public after HTTP %d! %r" % (code, pub_hits)
+
+    # 5. Sticky public HTTPS: dropped response after POST must NOT retry on lan or wipe endpoint.json.
+    lan_mode[0] = "ok"; pub_mode[0] = "drop"; lan_hits.clear(); pub_hits.clear()
+    rc, out = run_control(both_cfg, ["sess1", "next"], ep_state={"which": "public", "since": time.time()})
+    assert rc == 1 and out["ok"] is False, out
+    assert len(pub_hits) == 1 and pub_hits[0] == ("POST", "/Sessions/sess1/Playing/NextTrack"), pub_hits
+    assert len(lan_hits) == 0, "POST retried on lan after public lost response! %r" % (lan_hits,)
+    assert json.load(open(ep_file)).get("which") == "public", "endpoint.json was wiped after post-send failure"
+
+    # 6. Pre-send failure (connection refused on dead LAN port) STILL fails over once to public.
+    pub_mode[0] = "ok"; pub_hits.clear()
+    dead_lan_cfg = {
+        "url": "http://127.0.0.1:1",
+        "public_url": "https://127.0.0.1:%d" % pub_port,
+        "token": token,
+    }
+    rc, out = run_control(dead_lan_cfg, ["sess1", "playpause"])
+    assert rc == 0 and out["ok"] is True, out
+    assert len(pub_hits) == 1 and pub_hits[0] == ("POST", "/Sessions/sess1/Playing/PlayPause"), pub_hits
+
+    # 7. Pre-send failure (stalled TLS handshake, zero HTTP bytes sent) STILL fails over once to public.
+    pub_mode[0] = "ok"; pub_hits.clear()
+    stall_tls_cfg = {
+        "url": "https://127.0.0.1:%d" % stall_tls_port,
+        "public_url": "https://127.0.0.1:%d" % pub_port,
+        "token": token,
+    }
+    rc, out = run_control(stall_tls_cfg, ["sess1", "mute"])
+    assert rc == 0 and out["ok"] is True, out
+    assert len(pub_hits) == 1 and pub_hits[0] == ("POST", "/Sessions/sess1/Command/ToggleMute"), pub_hits
+
+    # 8. Idempotent GET /Sessions STILL fails over after a dropped response on primary.
+    lan_mode[0] = "drop"; pub_mode[0] = "ok"; lan_hits.clear(); pub_hits.clear()
+    if os.path.exists(ep_file):
+        os.unlink(ep_file)
+    jellyfin._chosen = None
+    res = jellyfin.request(both_cfg, "/Sessions", method="GET")
+    assert res == [], res
+    assert len(lan_hits) == 1 and len(pub_hits) == 1, (lan_hits, pub_hits)
+finally:
+    lan_srv.shutdown()
+    pub_srv.shutdown()
+    jellyfin.CONFIG = orig_config
+    jellyfin.STATE_DIR = orig_state_dir
+    jellyfin.ENDPOINT_FILE = orig_ep_file
+    jellyfin.LAN_TIMEOUT = orig_lan_tmo
+    jellyfin.PUBLIC_TIMEOUT = orig_pub_tmo
+    jellyfin._chosen = orig_chosen
+PY
+then
+  pass=$((pass + 1)); echo "  ok    control POST never retries on alternate endpoint after send (drop/timeout/HTTP error), while pre-send & GET failover still work"
+else
+  fail=$((fail + 1)); echo "  FAIL  control POST post-send failover regression check failed"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "backend config: all $pass assertions passed"
