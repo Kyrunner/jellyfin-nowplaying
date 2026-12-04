@@ -13,6 +13,7 @@ rather than string-joined into one path.
 """
 
 import json
+import math
 import sys
 import urllib.error
 import urllib.parse
@@ -21,6 +22,7 @@ import jellyfin
 
 SEEK_SECONDS = 30
 TICKS_PER_SEC = 10_000_000
+MAX_TICKS = 86400 * 365 * TICKS_PER_SEC
 
 # /Sessions/<id>/Playing/<verb>
 PLAYING = {
@@ -39,7 +41,7 @@ COMMAND = {
 
 
 def fail(msg):
-    print(json.dumps({"ok": False, "error": str(msg)}))
+    print(json.dumps({"ok": False, "error": str(msg)}, allow_nan=False))
     return 1
 
 
@@ -51,9 +53,17 @@ def load_config():
 
 
 def post(cfg, path):
-    # Same LAN-then-public road as the poll, so a button pressed away from home
-    # reaches the same Jellyfin the popup is showing.
+    # Same primary-then-public road as the poll, so a button pressed away from
+    # home reaches the same Jellyfin the popup is showing.
     jellyfin.request(cfg, path, method="POST")
+
+
+def _safe_ticks(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    if not math.isfinite(val) or val < 0:
+        return 0
+    return min(int(val), MAX_TICKS)
 
 
 def session_position_ticks(cfg, session_id):
@@ -64,18 +74,25 @@ def session_position_ticks(cfg, session_id):
     is up to one poll interval stale, and seeking from a stale base would drift by
     however long ago the last poll was.
     """
-    sessions = jellyfin.request(cfg, "/Sessions") or []
+    sessions = jellyfin.request(cfg, "/Sessions")
+    if not isinstance(sessions, list):
+        raise ValueError("bad response")
     for s in sessions:
+        if not isinstance(s, dict):
+            continue
         if s.get("Id") != session_id:
             continue
-        if not s.get("NowPlayingItem"):
+        npi = s.get("NowPlayingItem")
+        if not isinstance(npi, dict) or not npi:
             raise ValueError("nothing is playing")
-        ps = s.get("PlayState") or {}
+        ps = s.get("PlayState")
+        if not isinstance(ps, dict):
+            ps = {}
         if not ps.get("CanSeek"):
             raise ValueError("this client cannot seek")
-        pos = ps.get("PositionTicks")
-        runtime = (s.get("NowPlayingItem") or {}).get("RunTimeTicks") or 0
-        return int(pos or 0), int(runtime)
+        pos = _safe_ticks(ps.get("PositionTicks"))
+        runtime = _safe_ticks(npi.get("RunTimeTicks"))
+        return pos, runtime
     raise ValueError("that session is gone")
 
 
@@ -84,16 +101,21 @@ def main(argv):
         return fail("usage: control.py <session_id> <action>")
     session_id, action = argv
 
+    if not isinstance(session_id, str) or not jellyfin._SAFE_ID_RE.fullmatch(session_id):
+        return fail("invalid session id")
+
     try:
         cfg = load_config()
     except ValueError as e:
         return fail(e)
 
+    quoted_id = urllib.parse.quote(session_id, safe="")
+
     try:
         if action in PLAYING:
-            post(cfg, "/Sessions/%s/Playing/%s" % (session_id, PLAYING[action]))
+            post(cfg, "/Sessions/%s/Playing/%s" % (quoted_id, PLAYING[action]))
         elif action in COMMAND:
-            post(cfg, "/Sessions/%s/Command/%s" % (session_id, COMMAND[action]))
+            post(cfg, "/Sessions/%s/Command/%s" % (quoted_id, COMMAND[action]))
         elif action in ("back30", "fwd30"):
             pos, runtime = session_position_ticks(cfg, session_id)
             delta = SEEK_SECONDS * TICKS_PER_SEC * (1 if action == "fwd30" else -1)
@@ -102,9 +124,12 @@ def main(argv):
                 # Seeking past the end is how you make a client stop dead rather than
                 # advance; clamp just short of it instead.
                 target = min(target, max(0, runtime - TICKS_PER_SEC))
-            post(cfg,
-                 "/Sessions/%s/Playing/Seek?%s" % (
-                     session_id, urllib.parse.urlencode({"seekPositionTicks": target})))
+            post(
+                cfg,
+                "/Sessions/%s/Playing/Seek?%s" % (
+                    quoted_id, urllib.parse.urlencode({"seekPositionTicks": target})
+                ),
+            )
         else:
             return fail("unknown action %r" % action)
     except jellyfin.AuthError:
@@ -115,12 +140,14 @@ def main(argv):
         if e.code == 404:
             return fail("that session is gone")
         return fail("http %d" % e.code)
+    except TimeoutError:
+        return fail("timed out")
     except ValueError as e:
         return fail(e)
     except Exception:
         return fail("unreachable")
 
-    print(json.dumps({"ok": True, "error": ""}))
+    print(json.dumps({"ok": True, "error": ""}, allow_nan=False))
     return 0
 
 

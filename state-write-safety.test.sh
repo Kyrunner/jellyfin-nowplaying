@@ -165,6 +165,26 @@ check "state dir created 0700" \
 check "sticky root-owned ancestor accepted" \
   "1777 root" "$(stat -c '%a %U' "$(dirname "$WORK")")"
 
+# _load_json uses create=False and O_NONBLOCK + S_ISREG, so reading a missing
+# directory never creates it and reading a FIFO never blocks.
+rm -rf "$WORK/nocreate"
+check "_load_json does not create missing state dir" \
+  "default:absent" "$(XDG_STATE_HOME="$WORK/nocreate" run_py <<'PY' 2>/dev/null
+import jellyfin, os
+val = jellyfin._load_json(jellyfin.ENDPOINT_FILE, "default")
+print("%s:%s" % (val, "present" if os.path.exists(jellyfin.STATE_DIR) else "absent"))
+PY
+)"
+
+rm -rf "$WORK/fifostate"; mkdir -p "$WORK/fifostate/omarchy-jellyfin"; chmod 0700 "$WORK/fifostate/omarchy-jellyfin"
+mkfifo "$WORK/fifostate/omarchy-jellyfin/endpoint.json"
+check "_load_json refuses FIFO without blocking" \
+  "default" "$(XDG_STATE_HOME="$WORK/fifostate" run_py <<'PY' 2>/dev/null
+import jellyfin
+print(jellyfin._load_json(jellyfin.ENDPOINT_FILE, "default"))
+PY
+)"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

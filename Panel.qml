@@ -47,14 +47,29 @@ Panel {
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
 
+  function safePosterUri(u) {
+    if (typeof u !== "string") return ""
+    if (!/^file:\/\/\/[^\x00-\x1f?#]+\/[0-9a-f]{32}\.(png|jpg|webp|gif)$/.test(u)) return ""
+    if (/(?:^|\/)\.\.(?:\/|$)|%2e|%2f|%5c/i.test(u)) return ""
+    return u
+  }
+
+  function safeWebUrl(u) {
+    if (typeof u !== "string") return ""
+    if (!/^https?:\/\/[^\s\x00-\x1f]+$/i.test(u)) return ""
+    return u
+  }
+
   // Live playback position: the polled value plus seconds elapsed since that poll.
   // Reads `jf.tick` so the binding re-evaluates every second; frozen while paused,
   // and never allowed past the runtime (a stream that ends between polls would
   // otherwise keep counting up).
   function livePos(s) {
     if (!s) return 0
-    var p = s.position_sec + (s.paused ? 0 : jf.tick)
-    return (s.duration_sec > 0 && p > s.duration_sec) ? s.duration_sec : p
+    var base = (typeof s.position_sec === "number" && isFinite(s.position_sec) && s.position_sec >= 0) ? s.position_sec : 0
+    var p = base + (s.paused ? 0 : jf.tick)
+    var d = (typeof s.duration_sec === "number" && isFinite(s.duration_sec) && s.duration_sec > 0) ? s.duration_sec : 0
+    return (d > 0 && p > d) ? d : p
   }
 
   // A runtime is read as hours+minutes, not as 103 minutes: 6159 -> "1h 43m".
@@ -237,9 +252,7 @@ Panel {
               // invisible at zero layout width never gets driven to load, so the status
               // it is waiting for never arrives and the poster silently never appears.
               Image {
-                readonly property string localPoster: (typeof modelData.poster_url === "string"
-                                                       && modelData.poster_url.startsWith("file:///"))
-                                                      ? modelData.poster_url : ""
+                readonly property string localPoster: root.safePosterUri(modelData.poster_url)
                 Layout.alignment: Qt.AlignTop
                 visible: localPoster !== ""
                 source: localPoster
@@ -260,24 +273,27 @@ Panel {
               // backend, so QML never needs to know the server address or the route.
               Text {
                 id: titleText
+                readonly property string safeUrl: root.safeWebUrl(modelData.web_url)
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
                 text: modelData.title
-                color: titleMouse.containsMouse && modelData.web_url ? root.urgent : root.foreground
+                color: titleMouse.containsMouse && safeUrl !== "" ? root.urgent : root.foreground
                 font.family: root.fontFamily
                 font.bold: true
-                font.underline: titleMouse.containsMouse && !!modelData.web_url
+                font.underline: titleMouse.containsMouse && safeUrl !== ""
                 wrapMode: Text.WordWrap
 
                 MouseArea {
                   id: titleMouse
                   anchors.fill: parent
-                  hoverEnabled: !!modelData.web_url
-                  enabled: !!modelData.web_url
-                  cursorShape: modelData.web_url ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  hoverEnabled: titleText.safeUrl !== ""
+                  enabled: titleText.safeUrl !== ""
+                  cursorShape: titleText.safeUrl !== "" ? Qt.PointingHandCursor : Qt.ArrowCursor
                   onClicked: {
-                    Qt.openUrlExternally(modelData.web_url)
-                    root.close()          // opening a browser over the panel leaves it stranded
+                    if (titleText.safeUrl !== "") {
+                      Qt.openUrlExternally(titleText.safeUrl)
+                      root.close()          // opening a browser over the panel leaves it stranded
+                    }
                   }
                 }
               }
@@ -288,6 +304,7 @@ Panel {
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
               }
               // His own curated label, verbatim from Jellyfin's stream DisplayTitle:
               // "DV P7 FEL CM v4.0 - 4K - HEVC [88.0 Mb/s]". Carries HDR/DV/FEL-or-MEL/CM

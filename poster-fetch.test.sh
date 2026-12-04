@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Byte-limited artwork fetching, image validation, safe caching, and QML guard.
+# Decoupled async artwork fetching, strict image sanitization & metadata
+# stripping, safe caching, wall-clock deadlines, and QML guards.
 #
 #   bash poster-fetch.test.sh
 #
@@ -35,40 +36,47 @@ TOKEN = os.environ["STUB_TOKEN"]
 STATE_PATH = os.environ["STATE_JSON"]
 
 
-def make_png(w=2, h=3, color=(20, 40, 80)):
-    def chunk(ctype, body):
-        crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
-        return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
+def png_chunk(ctype, body):
+    crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
+    return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
+
+
+def make_png(w=2, h=3, color=(20, 40, 80), extra_chunks=()):
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
     raw = b"".join(b"\x00" + bytes(color) * w for _ in range(h))
     idat = zlib.compress(raw)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+    chunks = [png_chunk(b"IHDR", ihdr)]
+    for ct, bd in extra_chunks:
+        chunks.append(png_chunk(ct, bd))
+    chunks.append(png_chunk(b"IDAT", idat))
+    chunks.append(png_chunk(b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
 
 
-def make_jpeg(w=120, h=180):
-    # Minimal structurally valid baseline JPEG with SOF0, SOS, and EOI.
+def make_jpeg(w=120, h=180, with_meta=False):
     sof0 = struct.pack(">BHHB", 8, h, w, 1) + b"\x01\x11\x00"
     sos = b"\x01\x01\x00\x00\x3f\x00"
-    return (
-        b"\xff\xd8"
-        + b"\xff\xc0" + struct.pack(">H", len(sof0) + 2) + sof0
-        + b"\xff\xda" + struct.pack(">H", len(sos) + 2) + sos
-        + b"\x00\x00"
-        + b"\xff\xd9"
-    )
+    parts = [b"\xff\xd8"]
+    if with_meta:
+        exif = b"Exif\x00\x00SECRET_CAMERA_META"
+        parts.append(b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif)
+        com = b"SECRET_COMMENT_DATA"
+        parts.append(b"\xff\xfe" + struct.pack(">H", len(com) + 2) + com)
+    parts.append(b"\xff\xc0" + struct.pack(">H", len(sof0) + 2) + sof0)
+    parts.append(b"\xff\xda" + struct.pack(">H", len(sos) + 2) + sos)
+    parts.append(b"\x12\xff\x00\x34\xff\xd0\x56")
+    parts.append(b"\xff\xd9")
+    return b"".join(parts)
 
 
 def make_png_bomb(w=30000, h=30000):
-    def chunk(ctype, body):
-        crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
-        return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01") + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01") + png_chunk(b"IEND", b"")
 
 
-VALID_PNG = make_png(2, 3, (10, 20, 30))
+VALID_PNG = make_png(2, 3, (10, 20, 30), extra_chunks=[(b"tEXt", b"Comment\x00SECRET_PNG_META")])
 VALID_PNG_2 = make_png(2, 3, (90, 80, 70))
-VALID_JPG = make_jpeg(120, 180)
+VALID_JPG = make_jpeg(120, 180, with_meta=True)
 BOMB_PNG = make_png_bomb(30000, 30000)
 
 LOCK = threading.Lock()
@@ -148,8 +156,6 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
             elif item_id == "series_jpg":
                 self._send_bytes(200, "image/jpeg", VALID_JPG)
             elif item_id == "slow_body":
-                # Trickles 1 byte every 50ms: resets naive per-read socket timeouts
-                # forever unless a total wall-clock deadline is enforced.
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(VALID_PNG) + 200))
@@ -168,7 +174,6 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
             elif item_id == "slow_headers":
-                # Slowloris header trickle: sends one header line every 50ms.
                 self.close_connection = True
                 try:
                     self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n")
@@ -182,7 +187,6 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
             elif item_id.startswith("hang_"):
-                # Accepts connection and trickles slowly for 10s.
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Connection", "close")
@@ -196,11 +200,9 @@ class StubHandler(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
             elif item_id == "oversized_cl":
-                # Advertises > 1 MiB Content-Length and tries to send it.
                 body = VALID_PNG + (b"x" * (1200 * 1024))
                 self._send_bytes(200, "image/png", body)
             elif item_id == "oversized_stream":
-                # Streams > 1 MiB without Content-Length (Connection: close).
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Connection", "close")
@@ -290,7 +292,7 @@ for p in "$PORT" "$TLS_PORT" "$CATCH_PORT"; do
 done
 
 python3 - "$PLUGIN" "$WORK" "$PORT" "$TLS_PORT" "$GOOD_TOKEN" "$STATE_JSON" <<'PY'
-import json, os, pathlib, shutil, socket, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
+import hashlib, json, os, pathlib, re, shutil, socket, struct, subprocess, sys, time, urllib.parse, urllib.request, zlib
 
 PLUGIN, WORK, PORT, TLS_PORT, TOKEN, STATE_JSON = sys.argv[1:7]
 PORT = int(PORT)
@@ -326,14 +328,14 @@ def read_stub_state():
     return json.load(open(STATE_JSON))
 
 
-def run_backend(cfg):
+def run_backend(cfg, *args):
     cfg_path = os.path.join(WORK, "config.json")
     with open(cfg_path, "w") as f:
         json.dump(cfg, f)
     env = os.environ.copy()
     env["OMARCHY_JELLYFIN_CONFIG"] = cfg_path
     proc = subprocess.run(
-        ["bash", os.path.join(PLUGIN, "backend.sh")],
+        ["bash", os.path.join(PLUGIN, "backend.sh"), *args],
         env=env,
         capture_output=True,
         text=True,
@@ -353,10 +355,47 @@ def uri_to_path(uri):
     return urllib.parse.unquote(parsed.path)
 
 
+def png_chunk(ctype, body):
+    crc = zlib.crc32(ctype + body) & 0xFFFFFFFF
+    return struct.pack(">I", len(body)) + ctype + body + struct.pack(">I", crc)
+
+
+def make_png(w=2, h=3, color_type=2, bit_depth=8, interlace=0, extra_before=(), extra_after=(), raw_override=None, plte=None, trns=None):
+    ihdr = struct.pack(">IIBBBBB", w, h, bit_depth, color_type, 0, 0, interlace)
+    if raw_override is not None:
+        raw = raw_override
+    else:
+        expected = jellyfin._png_expected_size(w, h, color_type, bit_depth, interlace)
+        raw = b"\x00" * expected
+    idat = zlib.compress(raw)
+    chunks = [png_chunk(b"IHDR", ihdr)]
+    for ct, bd in extra_before:
+        chunks.append(png_chunk(ct, bd))
+    if plte is not None:
+        chunks.append(png_chunk(b"PLTE", plte))
+    if trns is not None:
+        chunks.append(png_chunk(b"tRNS", trns))
+    chunks.append(png_chunk(b"IDAT", idat))
+    for ct, bd in extra_after:
+        chunks.append(png_chunk(ct, bd))
+    chunks.append(png_chunk(b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(chunks)
+
+
+def webp_chunk(cid, payload):
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return cid + struct.pack("<I", len(payload)) + payload + pad
+
+
+def wrap_webp(chunks_bytes):
+    body = b"WEBP" + chunks_bytes
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
 LAN_CFG = {"url": f"http://127.0.0.1:{PORT}", "token": TOKEN}
 PUBLIC_CFG = {"url": "http://127.0.0.1:1", "token": TOKEN, "public_url": f"https://127.0.0.1:{TLS_PORT}"}
 
-print("end-to-end local artwork fetch and caching:")
+print("decoupled poll + async artwork worker:")
 pdir = clear_posters()
 set_sessions([{
     "Id": "sess1",
@@ -377,25 +416,42 @@ set_sessions([{
 }])
 rc, out = run_backend(LAN_CFG)
 st = read_stub_state()
-poster = out["streams"][0]["poster_url"]
-check("poll succeeds with valid PNG poster", rc == 0 and out["ok"] is True, out)
-check("poster_url is a local file:/// URI", isinstance(poster, str) and poster.startswith("file:///"), poster)
+s0 = out["streams"][0]
+check("poll makes ZERO network artwork requests when uncached",
+      rc == 0 and out["ok"] is True and len(st["image_requests"]) == 0,
+      (rc, st["image_requests"]))
+check("poll emits empty poster_url and valid poster_target when uncached",
+      s0["poster_url"] == "" and s0["poster_target"] == {"item_id": "movie_png", "tag": "tag1"},
+      (s0["poster_url"], s0["poster_target"]))
+
+# Async artwork worker fetches, sanitizes, strips metadata, and caches.
+rc_a, out_a = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": [s0["poster_target"]]}))
+st_a = read_stub_state()
+poster = out_a["posters"].get("movie_png:tag1", "")
+check("artwork worker succeeds and returns local file:/// PNG URI",
+      rc_a == 0 and out_a["ok"] is True and poster.startswith("file:///") and poster.endswith(".png") and out_a["failed"] == [],
+      out_a)
 local_path = uri_to_path(poster)
-check("local poster is a .png inside state posters dir",
-      local_path.startswith(os.path.abspath(pdir) + os.sep) and local_path.endswith(".png") and os.path.isfile(local_path),
+cached_bytes = open(local_path, "rb").read()
+check("cached PNG inside state posters dir has tEXt metadata stripped",
+      local_path.startswith(os.path.abspath(pdir) + os.sep)
+      and b"SECRET_PNG_META" not in cached_bytes
+      and b"tEXt" not in cached_bytes,
       local_path)
 check("artwork request sent no Authorization header",
-      len(st["image_requests"]) == 1 and st["image_requests"][0]["auth"] == "",
-      st["image_requests"])
+      len(st_a["image_requests"]) == 1 and st_a["image_requests"][0]["auth"] == "",
+      st_a["image_requests"])
 
-# Second poll hits cache without contacting stub for the image again.
+# Subsequent poll reads local cache without network I/O and emits poster_target: null.
 rc2, out2 = run_backend(LAN_CFG)
 st2 = read_stub_state()
-check("second poll reuses cached poster without re-fetching",
-      rc2 == 0 and out2["streams"][0]["poster_url"] == poster and len(st2["image_requests"]) == 1,
-      (out2["streams"][0]["poster_url"], len(st2["image_requests"])))
+check("subsequent poll serves cached poster with zero network artwork requests",
+      rc2 == 0 and out2["streams"][0]["poster_url"] == poster
+      and out2["streams"][0]["poster_target"] is None
+      and len(st2["image_requests"]) == 1,
+      (out2["streams"][0]["poster_url"], out2["streams"][0]["poster_target"], len(st2["image_requests"])))
 
-# Changing the image tag busts the cache and writes a new file.
+# Changing the image tag busts the cache and emits a new poster_target.
 set_sessions([{
     "Id": "sess1",
     "UserName": "viewer",
@@ -410,12 +466,15 @@ set_sessions([{
     },
 }])
 rc3, out3 = run_backend(LAN_CFG)
-poster2 = out3["streams"][0]["poster_url"]
+t3 = out3["streams"][0]["poster_target"]
+rc3a, out3a = run_backend(LAN_CFG, "artwork", json.dumps([t3]))
+poster2 = out3a["posters"].get("movie_png:tag2", "")
 check("changed tag busts cache and fetches new local file",
-      rc3 == 0 and isinstance(poster2, str) and poster2.startswith("file:///") and poster2 != poster and os.path.isfile(uri_to_path(poster2)),
-      (poster, poster2))
+      rc3 == 0 and out3["streams"][0]["poster_url"] == "" and t3 == {"item_id": "movie_png", "tag": "tag2"}
+      and rc3a == 0 and poster2.startswith("file:///") and poster2 != poster and os.path.isfile(uri_to_path(poster2)),
+      (t3, poster, poster2))
 
-# Episode uses series poster (JPEG) rather than episode still.
+# Episode targets series JPEG poster and strips EXIF/COM metadata.
 set_sessions([{
     "Id": "sess2",
     "UserName": "viewer",
@@ -435,23 +494,29 @@ set_sessions([{
     },
 }])
 rc4, out4 = run_backend(LAN_CFG)
-ep_poster = out4["streams"][0]["poster_url"]
+ep_target = out4["streams"][0]["poster_target"]
+rc4a, out4a = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": [ep_target]}))
+ep_poster = out4a["posters"].get("series_jpg:sertag1", "")
+ep_bytes = open(uri_to_path(ep_poster), "rb").read() if ep_poster else b""
 st4 = read_stub_state()
-check("episode fetches series JPEG poster locally",
-      rc4 == 0 and isinstance(ep_poster, str) and ep_poster.startswith("file:///") and ep_poster.endswith(".jpg")
+check("episode artwork worker fetches series JPEG and strips EXIF/COM metadata",
+      rc4 == 0 and ep_target == {"item_id": "series_jpg", "tag": "sertag1"}
+      and rc4a == 0 and ep_poster.startswith("file:///") and ep_poster.endswith(".jpg")
+      and b"SECRET_CAMERA_META" not in ep_bytes and b"SECRET_COMMENT_DATA" not in ep_bytes
       and st4["image_requests"][0]["item_id"] == "series_jpg",
-      (ep_poster, st4["image_requests"]))
+      (ep_target, ep_poster))
 
-# Public HTTPS failover fetches artwork over HTTPS too.
+# Public HTTPS failover works with artwork worker too.
 clear_posters()
 ep_file = os.path.join(os.environ["XDG_STATE_HOME"], "omarchy-jellyfin", "endpoint.json")
 if os.path.exists(ep_file):
     os.unlink(ep_file)
 rc5, out5 = run_backend(PUBLIC_CFG)
-pub_poster = out5["streams"][0]["poster_url"]
-check("public HTTPS failover fetches and caches local poster",
-      rc5 == 0 and out5["endpoint"] == "public" and isinstance(pub_poster, str) and pub_poster.startswith("file:///"),
-      out5)
+rc5a, out5a = run_backend(PUBLIC_CFG, "artwork", json.dumps({"endpoint": out5["endpoint"], "targets": [out5["streams"][0]["poster_target"]]}))
+pub_poster = out5a["posters"].get("series_jpg:sertag1", "")
+check("public HTTPS failover fetches and caches local poster via artwork worker",
+      rc5 == 0 and out5["endpoint"] == "public" and rc5a == 0 and pub_poster.startswith("file:///"),
+      (out5, out5a))
 if os.path.exists(ep_file):
     os.unlink(ep_file)
 
@@ -466,58 +531,172 @@ for item_id, label in [
     ("redir_poster", "302 redirect on artwork URL"),
 ]:
     clear_posters()
-    set_sessions([{
-        "Id": "s",
-        "UserName": "viewer",
-        "DeviceName": "Box",
-        "Client": "Player",
-        "PlayState": {},
-        "NowPlayingItem": {
-            "Id": item_id,
-            "Name": "Hostile",
-            "Type": "Movie",
-            "ImageTags": {"Primary": "t1"},
-        },
-    }])
-    rc_h, out_h = run_backend(LAN_CFG)
+    set_sessions([])
+    rc_h, out_h = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": [{"item_id": item_id, "tag": "t1"}]}))
     st_h = read_stub_state()
     files = os.listdir(pdir) if os.path.isdir(pdir) else []
-    ok = rc_h == 0 and out_h["ok"] is True and out_h["streams"][0]["poster_url"] is None and files == []
+    ok = rc_h == 0 and out_h["ok"] is True and out_h["posters"] == {} and f"{item_id}:t1" in out_h["failed"] and files == []
     if item_id == "redir_poster":
         ok = ok and st_h["caught"] == 0
-    check(f"{label} is refused without writing to disk", ok, (out_h["streams"][0]["poster_url"], files, st_h["caught"]))
+    check(f"{label} is refused, marked failed, and never written to disk", ok, (out_h, files, st_h["caught"]))
 
-print("image validator format coverage:")
-# Minimal valid GIF89a (1x1)
-valid_gif = b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b"
-check("valid GIF89a accepted", jellyfin.validate_image(valid_gif) == "gif")
-# Minimal valid WebP VP8 (lossy)
+print("strict image sanitization & metadata stripping:")
+# PNG: ancillary metadata stripping & idempotence
+png_meta = make_png(4, 4, extra_before=[(b"tEXt", b"Author\x00SECRET"), (b"eXIf", b"EXIFDATA")], extra_after=[(b"tIME", b"\x07\xe8\x01\x01\x00\x00\x00")])
+san_png = jellyfin.sanitize_image(png_meta)
+check("PNG strips all ancillary chunks and is idempotent",
+      san_png is not None and san_png[0] == "png"
+      and b"SECRET" not in san_png[1] and b"EXIFDATA" not in san_png[1] and b"tIME" not in san_png[1]
+      and jellyfin.sanitize_image(san_png[1]) == san_png)
+
+# PNG: IDAT zip bomb (small valid dims 4x4, zlib expands to 256 KiB)
+png_zipbomb = make_png(4, 4, raw_override=b"\x00" * (256 * 1024))
+check("PNG IDAT zip bomb rejected", jellyfin.sanitize_image(png_zipbomb) is None)
+
+# PNG: bad CRC rejected
+bad_crc_png = bytearray(san_png[1])
+bad_crc_png[25] ^= 0xFF
+check("PNG corrupt CRC rejected", jellyfin.sanitize_image(bytes(bad_crc_png)) is None)
+
+# PNG: invalid (color_type, bit_depth) rejected
+check("PNG invalid color_type/bit_depth (2, 4) rejected",
+      jellyfin.sanitize_image(make_png(2, 2, color_type=2, bit_depth=4)) is None)
+
+# PNG: APNG rejected
+png_apng = make_png(2, 2, extra_before=[(b"acTL", struct.pack(">II", 2, 0))])
+check("PNG APNG (acTL) rejected", jellyfin.sanitize_image(png_apng) is None)
+
+# PNG: non-contiguous IDAT rejected
+ihdr2 = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+z2 = zlib.compress(b"\x00" * (2 * (1 + 6)))
+non_contig = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr2) + png_chunk(b"IDAT", z2[:4])
+              + png_chunk(b"tEXt", b"a\x00b") + png_chunk(b"IDAT", z2[4:]) + png_chunk(b"IEND", b""))
+check("PNG non-contiguous IDAT rejected", jellyfin.sanitize_image(non_contig) is None)
+
+# PNG: trailing bytes after IEND rejected
+check("PNG trailing bytes after IEND rejected", jellyfin.sanitize_image(san_png[1] + b"\x00") is None)
+
+# PNG: Adam7 interlaced accepted
+check("PNG Adam7 interlaced accepted",
+      jellyfin.sanitize_image(make_png(13, 11, color_type=6, bit_depth=8, interlace=1)) is not None)
+
+# PNG: indexed (color_type=3) with PLTE+tRNS accepted; without PLTE rejected
+png_idx_ok = make_png(2, 2, color_type=3, bit_depth=8, plte=b"\xff\x00\x00\x00\xff\x00", trns=b"\x80\xff")
+san_idx = jellyfin.sanitize_image(png_idx_ok)
+check("PNG indexed with PLTE+tRNS accepted and keeps PLTE+tRNS",
+      san_idx is not None and b"PLTE" in san_idx[1] and b"tRNS" in san_idx[1])
+check("PNG indexed without PLTE rejected",
+      jellyfin.sanitize_image(make_png(2, 2, color_type=3, bit_depth=8)) is None)
+
+# PNG: bundled real asset sanitizes cleanly (bKGD stripped)
+real_png = open(os.path.join(PLUGIN, "jellyfin.png"), "rb").read()
+san_real = jellyfin.sanitize_image(real_png)
+check("bundled jellyfin.png sanitizes cleanly with bKGD stripped",
+      san_real is not None and san_real[0] == "png" and b"bKGD" not in san_real[1]
+      and jellyfin.sanitize_image(san_real[1]) == san_real)
+
+# JPEG: APP*/COM stripping, stuffing/restart handling, DNL/excess-SOS/trailing rejection
+sof0 = struct.pack(">BHHB", 8, 120, 180, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+sos3 = b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"
+jpg_with_meta = (
+    b"\xff\xd8"
+    + b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    + b"\xff\xe1" + struct.pack(">H", 12) + b"Exif\x00\x00TEST"
+    + b"\xff\xfe" + struct.pack(">H", 10) + b"COMMENT!"
+    + b"\xff\xc0" + struct.pack(">H", len(sof0) + 2) + sof0
+    + b"\xff\xda" + struct.pack(">H", len(sos3) + 2) + sos3
+    + b"\xaa\xff\x00\xbb\xff\xd0\xcc"
+    + b"\xff\xd9"
+)
+san_jpg = jellyfin.sanitize_image(jpg_with_meta)
+check("JPEG strips APP0/APP1/COM and handles FF 00 stuffing + RST0",
+      san_jpg is not None and san_jpg[0] == "jpg"
+      and b"JFIF" not in san_jpg[1] and b"Exif" not in san_jpg[1] and b"COMMENT!" not in san_jpg[1]
+      and jellyfin.sanitize_image(san_jpg[1]) == san_jpg)
+check("JPEG trailing bytes after EOI rejected", jellyfin.sanitize_image(san_jpg[1] + b"\x00") is None)
+jpg_dnl = san_jpg[1][:-2] + b"\xff\xdc\x00\x04\x00\x78\xff\xd9"
+check("JPEG DNL marker rejected", jellyfin.sanitize_image(jpg_dnl) is None)
+sof2 = struct.pack(">BHHB", 8, 120, 180, 1) + b"\x01\x11\x00"
+sos1 = b"\x01\x01\x00\x00\x3f\x00"
+one_scan = b"\xff\xda" + struct.pack(">H", len(sos1) + 2) + sos1 + b"\x11\x22"
+jpg_prog_ok = b"\xff\xd8\xff\xc2" + struct.pack(">H", len(sof2) + 2) + sof2 + one_scan * 4 + b"\xff\xd9"
+jpg_prog_many = b"\xff\xd8\xff\xc2" + struct.pack(">H", len(sof2) + 2) + sof2 + one_scan * 17 + b"\xff\xd9"
+check("JPEG progressive with <=16 scans accepted", jellyfin.sanitize_image(jpg_prog_ok) is not None)
+check("JPEG progressive with >16 scans rejected", jellyfin.sanitize_image(jpg_prog_many) is None)
+sof0_bomb = struct.pack(">BHHB", 8, 3000, 3000, 1) + b"\x01\x11\x00"
+jpg_bomb = b"\xff\xd8\xff\xc0" + struct.pack(">H", len(sof0_bomb) + 2) + sof0_bomb + one_scan + b"\xff\xd9"
+check("JPEG >2048px rejected", jellyfin.sanitize_image(jpg_bomb) is None)
+
+# WebP: VP8, VP8L, metadata stripping, animated rejection, trailing rejection
 vp8_payload = bytes([0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a]) + struct.pack("<HH", 120, 180)
-valid_webp_vp8 = b"RIFF" + struct.pack("<I", 12 + len(vp8_payload)) + b"WEBP" + b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
-check("valid WebP VP8 accepted", jellyfin.validate_image(valid_webp_vp8) == "webp")
-# Minimal valid WebP VP8L (lossless)
+valid_webp_vp8 = wrap_webp(webp_chunk(b"VP8 ", vp8_payload))
+check("WebP VP8 accepted", jellyfin.sanitize_image(valid_webp_vp8) == ("webp", valid_webp_vp8))
+
 bits = (119 & 0x3FFF) | ((179 & 0x3FFF) << 14)
 vp8l_payload = b"\x2f" + struct.pack("<I", bits)
-valid_webp_vp8l = b"RIFF" + struct.pack("<I", 12 + len(vp8l_payload)) + b"WEBP" + b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
-check("valid WebP VP8L accepted", jellyfin.validate_image(valid_webp_vp8l) == "webp")
-# Minimal valid WebP VP8X (extended)
-vp8x_payload = b"\x00\x00\x00\x00" + (119).to_bytes(3, "little") + (179).to_bytes(3, "little")
-valid_webp_vp8x = b"RIFF" + struct.pack("<I", 12 + len(vp8x_payload)) + b"WEBP" + b"VP8X" + struct.pack("<I", len(vp8x_payload)) + vp8x_payload
-check("valid WebP VP8X accepted", jellyfin.validate_image(valid_webp_vp8x) == "webp")
-# JPEG decompression bomb (30000x30000 in SOF0)
-sof0_bomb = struct.pack(">BHHB", 8, 30000, 30000, 1) + b"\x01\x11\x00"
-sos = b"\x01\x01\x00\x00\x3f\x00"
-jpeg_bomb = b"\xff\xd8\xff\xc0" + struct.pack(">H", len(sof0_bomb) + 2) + sof0_bomb + b"\xff\xda" + struct.pack(">H", len(sos) + 2) + sos + b"\x00\xff\xd9"
-check("JPEG decompression bomb rejected", jellyfin.validate_image(jpeg_bomb) is None)
-# Truncated JPEG (no EOI)
-check("truncated JPEG rejected", jellyfin.validate_image(jpeg_bomb[:-2]) is None)
-# Bundled real PNG validates cleanly
-check("real PNG asset validates", jellyfin.validate_image(open(os.path.join(PLUGIN, "jellyfin.png"), "rb").read()) == "png")
+valid_webp_vp8l = wrap_webp(webp_chunk(b"VP8L", vp8l_payload))
+check("WebP VP8L accepted", jellyfin.sanitize_image(valid_webp_vp8l) == ("webp", valid_webp_vp8l))
+
+vp8x_meta_flags = bytes([0x08 | 0x04 | 0x20, 0, 0, 0]) + (119).to_bytes(3, "little") + (179).to_bytes(3, "little")
+webp_with_meta = wrap_webp(
+    webp_chunk(b"VP8X", vp8x_meta_flags)
+    + webp_chunk(b"ICCP", b"ICC_PROFILE")
+    + webp_chunk(b"VP8 ", vp8_payload)
+    + webp_chunk(b"EXIF", b"EXIF_SECRET")
+    + webp_chunk(b"XMP ", b"<xmp>SECRET</xmp>")
+)
+san_webp = jellyfin.sanitize_image(webp_with_meta)
+check("WebP strips ICCP/EXIF/XMP and rebuilds clean RIFF",
+      san_webp == ("webp", valid_webp_vp8)
+      and b"EXIF_SECRET" not in san_webp[1] and b"ICC_PROFILE" not in san_webp[1])
+
+vp8x_alpha = bytes([0x10 | 0x08, 0, 0, 0]) + (119).to_bytes(3, "little") + (179).to_bytes(3, "little")
+webp_alpha = wrap_webp(
+    webp_chunk(b"VP8X", vp8x_alpha)
+    + webp_chunk(b"ALPH", b"\x00\x01\x02")
+    + webp_chunk(b"VP8 ", vp8_payload)
+    + webp_chunk(b"EXIF", b"EXIF_SECRET")
+)
+san_webp_alpha = jellyfin.sanitize_image(webp_alpha)
+check("WebP VP8X+ALPH+VP8 strips EXIF and preserves alpha-only VP8X",
+      san_webp_alpha is not None and b"EXIF_SECRET" not in san_webp_alpha[1]
+      and b"ALPH" in san_webp_alpha[1] and jellyfin.sanitize_image(san_webp_alpha[1]) == san_webp_alpha)
+
+vp8x_anim = bytes([0x02, 0, 0, 0]) + (119).to_bytes(3, "little") + (179).to_bytes(3, "little")
+check("WebP animated (VP8X anim bit) rejected",
+      jellyfin.sanitize_image(wrap_webp(webp_chunk(b"VP8X", vp8x_anim) + webp_chunk(b"VP8 ", vp8_payload))) is None)
+check("WebP ANIM chunk rejected",
+      jellyfin.sanitize_image(wrap_webp(webp_chunk(b"VP8 ", vp8_payload) + webp_chunk(b"ANIM", b"\x00" * 6))) is None)
+check("WebP trailing bytes rejected", jellyfin.sanitize_image(valid_webp_vp8 + b"\x00") is None)
+check("WebP VP8X without bitstream rejected",
+      jellyfin.sanitize_image(wrap_webp(webp_chunk(b"VP8X", vp8x_meta_flags))) is None)
+
+# GIF: extension stripping, GCE preservation, multi-frame & trailing rejection
+gif_hdr = b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+gif_gce = b"\x21\xf9\x04\x00\x00\x00\x00\x00"
+gif_com = b"\x21\xfe\x06SECRET\x00"
+gif_app = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+gif_frame = b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00"
+gif_meta = gif_hdr + gif_com + gif_app + gif_gce + gif_frame + b"\x3b"
+san_gif = jellyfin.sanitize_image(gif_meta)
+check("GIF strips Comment/App extensions and preserves single GCE",
+      san_gif == ("gif", gif_hdr + gif_gce + gif_frame + b"\x3b")
+      and b"SECRET" not in san_gif[1] and b"NETSCAPE" not in san_gif[1]
+      and jellyfin.sanitize_image(san_gif[1]) == san_gif)
+check("GIF multi-frame rejected",
+      jellyfin.sanitize_image(gif_hdr + gif_frame + gif_frame + b"\x3b") is None)
+check("GIF trailing bytes rejected",
+      jellyfin.sanitize_image(san_gif[1] + b"\x00") is None)
+bad_lzw_frame = gif_frame[:10] + b"\x09" + gif_frame[11:]
+check("GIF invalid LZW min code size rejected",
+      jellyfin.sanitize_image(gif_hdr + bad_lzw_frame + b"\x3b") is None)
 
 print("transport boundary and identifier safety:")
 clear_posters()
 check("public literal IP over http:// refused for artwork",
       jellyfin.fetch_poster("lan", "http://203.0.113.10:8095", "movie_png", "tag1") is None)
+check("RFC 1918 IP over http:// refused for artwork",
+      jellyfin.fetch_poster("lan", "http://10.20.30.40:8095", "movie_png", "tag1") is None)
 check("plain http:// on public endpoint refused for artwork",
       jellyfin.fetch_poster("public", f"http://127.0.0.1:{PORT}", "movie_png", "tag1") is None)
 check("path traversal in item_id refused",
@@ -526,15 +705,14 @@ check("query injection in tag refused",
       jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "movie_png", "tag1&api_key=x") is None)
 
 orig_gai = socket.getaddrinfo
-socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", PORT))]
+socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", PORT))]
 try:
-    check("DNS resolving to public IP refused for artwork",
-          jellyfin.fetch_poster("lan", f"http://evil.local:{PORT}", "movie_png", "tag1") is None)
+    check("DNS resolving to RFC 1918 IP refused for artwork",
+          jellyfin.fetch_poster("lan", f"http://box.local:{PORT}", "movie_png", "tag1") is None)
 finally:
     socket.getaddrinfo = orig_gai
 
-print("poster cache filesystem safety and pruning:")
-# Symlinked posters dir refused
+print("poster cache filesystem safety, legacy eviction, and pruning:")
 clear_posters()
 target_dir = os.path.join(WORK, "symlink_target")
 os.makedirs(target_dir, exist_ok=True)
@@ -547,7 +725,6 @@ check("symlinked posters directory is refused",
       (res_symdir, os.listdir(target_dir)))
 os.unlink(pdir)
 
-# World-writable posters dir refused
 os.makedirs(pdir, mode=0o777, exist_ok=True)
 os.chmod(pdir, 0o777)
 res_ww = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "movie_png", "tag1")
@@ -556,8 +733,6 @@ check("world-writable posters directory is refused",
       (res_ww, os.listdir(pdir)))
 os.chmod(pdir, 0o700)
 
-# Planted symlink at exact cache filename is never read through or followed on write
-import hashlib
 victim = os.path.join(WORK, "victim_file")
 with open(victim, "wb") as f:
     f.write(b"untouched-victim")
@@ -569,11 +744,25 @@ check("planted symlink at cache file is replaced atomically without touching vic
       and open(victim, "rb").read() == b"untouched-victim"
       and not os.path.islink(os.path.join(pdir, f"{key}.png")))
 
-# No leftover temp files
-check("no temp files left in posters dir",
-      [n for n in os.listdir(pdir) if ".tmp" in n] == [])
+# Legacy unstripped PNG sitting in cache is evicted on lookup_cached_poster.
+legacy_path = os.path.join(pdir, f"{key}.png")
+with open(legacy_path, "wb") as f:
+    f.write(png_meta)
+check("legacy unstripped cache file is evicted on lookup",
+      jellyfin.lookup_cached_poster("movie_png", "tag1") is None and not os.path.exists(legacy_path))
 
-# Cache pruning bounds files to MAX_CACHED_POSTERS
+# Sibling extension is removed and stale .tmp (>60s) is pruned on write.
+sib_path = os.path.join(pdir, f"{key}.jpg")
+stale_tmp = os.path.join(pdir, ".stale.1234.tmp")
+with open(sib_path, "wb") as f:
+    f.write(b"old")
+with open(stale_tmp, "wb") as f:
+    f.write(b"tmp")
+os.utime(stale_tmp, (time.time() - 120, time.time() - 120))
+res_sib = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "movie_png", "tag1")
+check("sibling extension removed and stale .tmp (>60s) pruned on write",
+      res_sib is not None and not os.path.exists(sib_path) and not os.path.exists(stale_tmp))
+
 clear_posters()
 os.makedirs(pdir, mode=0o700, exist_ok=True)
 for i in range(jellyfin.MAX_CACHED_POSTERS + 10):
@@ -588,73 +777,50 @@ check("cache pruning caps posters dir at MAX_CACHED_POSTERS",
       and os.path.basename(uri_to_path(res_prune)) in remaining,
       len(remaining))
 
-print("artwork fetch count cap, deduplication, and wall-clock deadlines:")
-def make_session(idx, item_id, tag="t1"):
-    return {
-        "Id": f"sess_{idx}",
-        "UserName": "viewer",
-        "DeviceName": f"Device {idx}",
-        "Client": "Player",
-        "SupportsRemoteControl": True,
-        "SupportsMediaControl": True,
-        "PlayState": {"IsPaused": False, "PositionTicks": 0, "CanSeek": True},
-        "NowPlayingItem": {
-            "Id": item_id,
-            "Name": f"Item {idx}",
-            "Type": "Movie",
-            "RunTimeTicks": 36000000000,
-            "ImageTags": {"Primary": tag},
-        },
-    }
-
-# 1. Per-poll uncached fetch cap (MAX_ARTWORK_FETCHES_PER_POLL = 4) across 8 streams.
+print("artwork batch count cap, deduplication, and wall-clock deadlines:")
+# 1. Batch of 8 uncached targets caps network fetches at 4 without negative-caching deferred targets.
 clear_posters()
-set_sessions([make_session(i, f"bulk_{i}", "t1") for i in range(8)])
-rc_b1, out_b1 = run_backend(LAN_CFG)
+set_sessions([])
+targets8 = [{"item_id": f"bulk_{i}", "tag": "t1"} for i in range(8)]
+rc_b1, out_b1 = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": targets8}))
 st_b1 = read_stub_state()
-posters_b1 = [s["poster_url"] for s in out_b1["streams"]]
-check("poll with 8 uncached streams publishes all 8 streams and caps network fetches",
+check("artwork batch caps network fetches at MAX_ARTWORK_FETCHES_PER_POLL and does not fail deferred targets",
       rc_b1 == 0 and out_b1["ok"] is True
-      and len(out_b1["streams"]) == 8
       and len(st_b1["image_requests"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
-      and sum(1 for p in posters_b1 if isinstance(p, str) and p.startswith("file:///")) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
-      and sum(1 for p in posters_b1 if p is None) == 8 - jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
-      (len(st_b1["image_requests"]), posters_b1))
+      and len(out_b1["posters"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
+      and out_b1["failed"] == [],
+      (len(st_b1["image_requests"]), out_b1))
 
-# Second poll fills the remaining 4 without re-fetching the first 4.
-rc_b2, out_b2 = run_backend(LAN_CFG)
+# Second batch fills remaining 4 using disk hits for the first 4.
+rc_b2, out_b2 = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": targets8}))
 st_b2 = read_stub_state()
-posters_b2 = [s["poster_url"] for s in out_b2["streams"]]
-check("second poll caches remaining 4 streams using disk hits for the first 4",
-      rc_b2 == 0 and out_b2["ok"] is True
-      and len(st_b2["image_requests"]) == 8
-      and all(isinstance(p, str) and p.startswith("file:///") for p in posters_b2),
-      (len(st_b2["image_requests"]), posters_b2))
+check("second artwork batch caches remaining 4 using disk hits for first 4",
+      rc_b2 == 0 and len(st_b2["image_requests"]) == 8 and len(out_b2["posters"]) == 8,
+      (len(st_b2["image_requests"]), len(out_b2["posters"])))
 
-# 2. In-poll deduplication + cached poster served even after uncached cap is reached.
+# 2. Deduplication + cached hit after cap.
 clear_posters()
 pre_cached = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "bulk_cached", "t1")
-set_sessions([
-    make_session(0, "bulk_dup", "t1"),
-    make_session(1, "bulk_dup", "t1"),  # duplicate of stream 0
-    make_session(2, "bulk_u1", "t1"),
-    make_session(3, "bulk_u2", "t1"),
-    make_session(4, "bulk_u3", "t1"),   # 4th unique uncached fetch
-    make_session(5, "bulk_u4", "t1"),   # 5th unique uncached -> deferred
-    make_session(6, "bulk_cached", "t1"),  # already on disk -> still served
-])
-rc_d, out_d = run_backend(LAN_CFG)
+set_sessions([])
+targets_dup = [
+    {"item_id": "bulk_dup", "tag": "t1"},
+    {"item_id": "bulk_dup", "tag": "t1"},
+    {"item_id": "bulk_u1", "tag": "t1"},
+    {"item_id": "bulk_u2", "tag": "t1"},
+    {"item_id": "bulk_u3", "tag": "t1"},
+    {"item_id": "bulk_u4", "tag": "t1"},
+    {"item_id": "bulk_cached", "tag": "t1"},
+]
+rc_d, out_d = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": targets_dup}))
 st_d = read_stub_state()
-pd = [s["poster_url"] for s in out_d["streams"]]
-check("in-poll deduplication avoids duplicate fetches and shares local URI",
-      rc_d == 0 and pd[0] is not None and pd[0] == pd[1]
-      and len(st_d["image_requests"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
-      (len(st_d["image_requests"]), pd[:2]))
-check("cached poster after fetch cap still resolves while excess uncached is deferred",
-      pd[5] is None and pd[6] == pre_cached,
-      (pd[5], pd[6], pre_cached))
+check("artwork batch deduplicates targets and serves cached hit even past fetch cap",
+      rc_d == 0 and len(st_d["image_requests"]) == jellyfin.MAX_ARTWORK_FETCHES_PER_POLL
+      and out_d["posters"].get("bulk_cached:t1") == pre_cached
+      and "bulk_u4:t1" not in out_d["posters"]
+      and "bulk_u4:t1" not in out_d["failed"],
+      (len(st_d["image_requests"]), out_d))
 
-# 3. Slow-drip body aborts at wall-clock deadline (HTTP and HTTPS).
+# 3. Slow-drip HTTP/HTTPS/slowloris abort at wall-clock deadline.
 clear_posters()
 t0 = time.monotonic()
 with jellyfin.PosterBudget(max_fetches=4, budget_sec=0.5) as b_http:
@@ -672,7 +838,6 @@ check("slow-drip HTTPS artwork body aborts at wall-clock deadline",
       res_slow_https is None and dt_https < 1.2,
       (res_slow_https, round(dt_https, 3)))
 
-# 4. Slowloris header trickle aborts at wall-clock deadline.
 t0 = time.monotonic()
 with jellyfin.PosterBudget(max_fetches=4, budget_sec=0.5) as b_hdr:
     res_slow_hdr = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "slow_headers", "t1", budget=b_hdr)
@@ -681,56 +846,46 @@ check("slowloris HTTP header trickle aborts at wall-clock deadline",
       res_slow_hdr is None and dt_hdr < 1.2,
       (res_slow_hdr, round(dt_hdr, 3)))
 
-# 5. End-to-end poll with multiple hanging posters publishes status within total deadline
-#    while still returning cached posters.
+# 4. Artwork batch with hanging posters returns within total budget and returns cached posters.
 clear_posters()
 cached_hang = jellyfin.fetch_poster("lan", f"http://127.0.0.1:{PORT}", "bulk_cached_ok", "t1")
-set_sessions([
-    make_session(0, "hang_0", "t1"),
-    make_session(1, "hang_1", "t1"),
-    make_session(2, "hang_2", "t1"),
-    make_session(3, "hang_3", "t1"),
-    make_session(4, "hang_4", "t1"),
-    make_session(5, "bulk_cached_ok", "t1"),
-])
+set_sessions([])
+hang_targets = [{"item_id": f"hang_{i}", "tag": "t1"} for i in range(5)] + [{"item_id": "bulk_cached_ok", "tag": "t1"}]
 t0 = time.monotonic()
-rc_hang, out_hang = run_backend(LAN_CFG)
+rc_hang, out_hang = run_backend(LAN_CFG, "artwork", json.dumps({"endpoint": "lan", "targets": hang_targets}))
 dt_hang = time.monotonic() - t0
-st_hang = read_stub_state()
-ph = [s["poster_url"] for s in out_hang["streams"]]
-check("end-to-end poll with 5 slow/hanging posters publishes all streams within total budget",
+check("artwork batch with hanging posters finishes within budget and serves cached posters",
       rc_hang == 0 and out_hang["ok"] is True
-      and len(out_hang["streams"]) == 6
       and dt_hang < jellyfin.ARTWORK_POLL_BUDGET_SEC + 1.5
-      and all(p is None for p in ph[:5])
-      and ph[5] == cached_hang
-      and len(st_hang["image_requests"]) <= jellyfin.MAX_ARTWORK_FETCHES_PER_POLL,
-      (round(dt_hang, 3), len(st_hang["image_requests"]), ph))
+      and out_hang["posters"].get("bulk_cached_ok:t1") == cached_hang
+      and "hang_0:t1" in out_hang["failed"],
+      (round(dt_hang, 3), out_hang))
 
-# 6. One hanging poster times out at per-request cap, leaving room for a fast poster in the same poll.
-clear_posters()
-set_sessions([
-    make_session(0, "hang_one", "t1"),
-    make_session(1, "movie_png", "t1"),
-])
-t0 = time.monotonic()
-rc_mix, out_mix = run_backend(LAN_CFG)
-dt_mix = time.monotonic() - t0
-pm = [s["poster_url"] for s in out_mix["streams"]]
-check("hanging first poster leaves remaining poll budget for a fast second poster",
-      rc_mix == 0 and out_mix["ok"] is True
-      and pm[0] is None
-      and isinstance(pm[1], str) and pm[1].startswith("file:///")
-      and dt_mix < jellyfin.ARTWORK_POLL_BUDGET_SEC + 1.5,
-      (round(dt_mix, 3), pm))
-
-print("QML local-only Image source guard:")
+print("QML guards and watchdog consistency:")
 panel_src = open(os.path.join(PLUGIN, "Panel.qml"), encoding="utf-8").read()
-check("Panel.qml gates poster source on file:///",
-      'startsWith("file:///")' in panel_src and 'source: modelData.poster_url' not in panel_src)
-check("no QML file embeds an http(s):// image source",
+svc_src = open(os.path.join(PLUGIN, "JellyfinService.qml"), encoding="utf-8").read()
+ready_src = open(os.path.join(PLUGIN, "Readiness.js"), encoding="utf-8").read()
+
+check("Panel.qml gates poster Image.source with strict hashed file:/// regex and traversal rejection",
+      "[0-9a-f]{32}\\.(png|jpg|webp|gif)$" in panel_src
+      and "%2e|%2f|%5c" in panel_src
+      and "source: modelData.poster_url" not in panel_src)
+check("Panel.qml sets both sourceSize.width and sourceSize.height and elide on user line",
+      "sourceSize.width:" in panel_src and "sourceSize.height:" in panel_src and "elide: Text.ElideRight" in panel_src)
+check("Panel.qml gates Qt.openUrlExternally on safeWebUrl",
+      "Qt.openUrlExternally(titleText.safeUrl)" in panel_src and "/^https?:\\/\\/" in panel_src)
+check("no QML file embeds a literal http:// or https:// URL",
       all("http://" not in open(p, encoding="utf-8").read() and "https://" not in open(p, encoding="utf-8").read()
           for p in pathlib.Path(PLUGIN).glob("*.qml")))
+
+m_wd = re.search(r"id:\s*pollWatchdog\b[\s\S]*?interval:\s*(\d+)", svc_src)
+m_ov = re.search(r"MAX_POLL_OVERRUN_MS\s*=\s*(\d+)", ready_src)
+check("JellyfinService.qml defines pollWatchdog, actionWatchdog, artworkWatchdog and negative-cache cooldown",
+      "id: pollWatchdog" in svc_src and "id: actionWatchdog" in svc_src
+      and "id: artworkWatchdog" in svc_src and "artworkFailedUntil" in svc_src)
+check("Readiness.js MAX_POLL_OVERRUN_MS exceeds pollWatchdog interval",
+      m_wd is not None and m_ov is not None and int(m_ov.group(1)) > int(m_wd.group(1)),
+      (m_wd.group(1) if m_wd else None, m_ov.group(1) if m_ov else None))
 
 print()
 print(f"poster fetch: {PASS} passed, {FAIL} failed")

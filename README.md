@@ -20,20 +20,26 @@ quiet, and a genuinely dead server still speaks up within a minute.
 `~/.config/omarchy-jellyfin/config.json`, mode 600:
 
 ```json
-{ "url": "http://<jellyfin-host>:8095", "token": "<jellyfin api key>" }
+{ "url": "https://<jellyfin-host>", "token": "<jellyfin api key>" }
 ```
 
 Use a **dedicated** Jellyfin API key (Dashboard → API Keys). Jellyfin keys are unscoped, so a separate key
 means revoking this machine's access never breaks anything else.
 
+Plain `http://` is allowed **only** for loopback addresses (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`).
+All non-loopback `url` and `public_url` endpoints require verified `https://` so automatic LAN re-probes can
+never send your API key over cleartext HTTP on untrusted or overlapping RFC 1918 networks.
+
 ## What it sends to the server
 
-Every request goes to the Jellyfin server named in the config (its LAN or public address), authenticated
-with the API key from that file. Nothing is sent anywhere else.
+Every request goes directly to the Jellyfin server named in the config (`url` or `public_url`); ambient
+`HTTP_PROXY`/`HTTPS_PROXY` environment variables are ignored/refused, and redirects are never followed.
+Nothing is sent anywhere else.
 
 | When | Request | Effect |
 |------|---------|--------|
-| Every poll | `GET /Sessions`; poster images (`GET /Items/<id>/Images/Primary`, fetched without the key, byte-limited and validated locally) | Read only. |
+| Every poll | `GET /Sessions` (local poster cache only — zero network artwork I/O during poll) | Read only. |
+| Async artwork fetch (after poll publishes) | `GET /Items/<id>/Images/Primary` (unauthenticated, byte-limited, sanitized and metadata-stripped locally) | Read only. |
 | Play/pause, stop, next, previous | `POST /Sessions/<id>/Playing/<PlayPause\|Stop\|NextTrack\|PreviousTrack>` | **Write.** Changes playback on that client. |
 | −30s / +30s | `GET /Sessions`, then `POST /Sessions/<id>/Playing/Seek` | **Write.** Moves the playback position. |
 | Volume down / up, mute | `POST /Sessions/<id>/Command/<VolumeDown\|VolumeUp\|ToggleMute>` | **Write.** Changes volume or mute on that client. |
@@ -59,7 +65,7 @@ cp -r jellyfin-nowplaying ~/.config/omarchy/plugins/ky.jellyfin-nowplaying
 # 2. Config — mode 600, outside the plugin dir so the token is never in the repo
 mkdir -p ~/.config/omarchy-jellyfin
 cat > ~/.config/omarchy-jellyfin/config.json <<'EOF'
-{ "url": "http://<jellyfin-host>:8095",
+{ "url": "https://<primary-jellyfin-url>",
   "token": "<dedicated jellyfin api key>",
   "web_base": "https://<public-jellyfin-url>",
   "public_url": "https://<public-jellyfin-url>" }
@@ -74,16 +80,21 @@ bash ~/.config/omarchy/plugins/ky.jellyfin-nowplaying/backend.sh
 omarchy-restart-shell
 ```
 
-- **`web_base` is optional** but drives the click-through; without it the title links to `url` (the LAN address),
-  which won't resolve off-network.
+- **`web_base` is optional** but drives the click-through; without it the title links to `url`, which may not
+  resolve off-network. Only `https://` or loopback `http://` bases without userinfo, query, or fragment are
+  accepted.
 - **`public_url` is optional** and is the API fallback: used only when `url` is unreachable, so the widget keeps
-  working away from home. `public_url` must be `https://`, and plain `http://` in `url` is allowed only when the
-  actual connected address is private or loopback (enforced on the socket before any token is sent); any public
-  destination requires `https://`. The token never follows a redirect, and replies over 4 MiB are refused. It defaults to `web_base`; set it to `""` if
-  Jellyfin must never be polled from outside the LAN. The LAN address is always tried first — at 10s polling this widget makes ~8,640 requests a day, and
-  pointing that at a public edge with a rate limiter or an IP-ban daemon is how you lock yourself out of your own
-  server. After a fallback it stays on the public endpoint for 10 minutes, then re-probes the LAN, so coming home
-  restores the fast path on its own. The popup shows `remote` while on that path. A wrong token never fails over.
+  working away from home. Both non-loopback `url` and `public_url` require verified `https://` — plain `http://`
+  is permitted strictly for loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`), enforced at the socket
+  before any token is sent. Ambient HTTP/HTTPS proxies and HTTP redirects are refused, and `/Sessions` replies
+  over 4 MiB are rejected. `public_url` defaults to `web_base`; set it to `""` to disable fallback. After a
+  fallback it stays on the public endpoint for 10 minutes before re-probing `url` in a single non-recursive pass.
+  The popup shows `remote` while on that path. A wrong token or refused endpoint never fails over.
+- **Bounded deadlines at every layer.** DNS resolution, TCP connect, non-blocking TLS handshakes, and HTTP
+  header/body reads all share monotonic wall-clock deadlines inside `jellyfin.py`. `backend.sh` wraps every
+  worker (`config`, `sessions`, `flatten`, `control`, `artwork`) with `timeout -k 2`, and `JellyfinService.qml`
+  runs watchdog timers and exit-recovery hooks for every `Process` so `poll`, `action`, and `artwork` can never
+  wedge.
 - ⛔ **A bar widget goes in `bar.layout.right`, NOT the top-level `plugins[]` array.** That array is for overlay
   plugins (`cliamp`, `wallpaper-engine`); a bar widget listed there silently never appears. Put the entry in
   `bar.layout.right` alongside your other bar items, e.g. between `omarchy.tray` and a VPN widget.
@@ -92,7 +103,6 @@ omarchy-restart-shell
 - ⚠️ **If the widget is invisible with nothing in the logs, the Panel is missing `implicitWidth`/`implicitHeight`.**
   The bar allocates zero width and logs no error — the failure is silent and looks identical to "plugin not loaded."
   `Panel.qml` sets both deliberately; the zero-width case is also how it hides when nobody is watching.
-- Icon: `nowplaying.png` is generated by `make_icon.py` (PIL, 8× supersample). Only re-run it to change the artwork.
 
 ## Test the backend without the widget
 
@@ -102,16 +112,18 @@ This is the point of keeping the fetch in a script — it can be proven from a t
 bash backend.sh                                  # uses the real config
 OMARCHY_JELLYFIN_CONFIG=/tmp/other.json bash backend.sh
 printf '%s' "$(cat fixture.json)" | python3 flatten.py   # transform alone, against a saved response
+bash backend.sh artwork '[{"item_id":"<id>","tag":"<tag>"}]'
 ```
 
 Expected shapes:
 
 ```
-{"ok":true,"error":null,"streams":[…]}          # streams: [] when nobody is watching
-{"ok":false,"error":"not configured", …}        # exit 1 — no config file
-{"ok":false,"error":"bad config", …}            # exit 1 — file unreadable, or url/token missing
-{"ok":false,"error":"auth failed", …}           # exit 1 — the server rejected the token
-{"ok":false,"error":"unreachable", …}           # exit 1
+{"ok":true,"error":null,"streams":[…],"endpoint":"lan"}  # streams: [] when nobody is watching
+{"ok":false,"error":"not configured","streams":[]}       # exit 1 — no config file
+{"ok":false,"error":"bad config","streams":[]}           # exit 1 — file unreadable, or url/token invalid
+{"ok":false,"error":"auth failed","streams":[]}          # exit 1 — the server rejected the token
+{"ok":false,"error":"timed out","streams":[]}            # exit 1 — worker exceeded its wall-clock deadline
+{"ok":false,"error":"unreachable","streams":[]}          # exit 1
 ```
 
 `bad config` and `auth failed` are kept strictly apart. A config mistake reported as an auth failure sends you
@@ -121,16 +133,20 @@ The five suites run with no server and no credentials:
 
 ```bash
 node Readiness.test.js          # the grace-window decision table
-bash backend-config.test.sh     # config parsing, against a stub Jellyfin on localhost
+bash backend-config.test.sh     # config parsing, transport boundary, failover, and control safety
 bash state-write-safety.test.sh # what the state writes refuse to follow
-bash poster-fetch.test.sh       # byte-limited artwork fetch, image validation and local-only QML Image
+bash poster-fetch.test.sh       # async artwork worker, strict sanitization/metadata stripping, and QML guards
 bash plain-text.test.sh         # every Text in every .qml renders as plain text
 ```
 
 ## Requirements
 
-Omarchy 4 ("Quattro", Quickshell bar), plus `curl`, `python3` and `sed` — all present on a stock Omarchy
-install. Nothing else is pulled in, and the plugin writes nothing outside its own popout.
+Omarchy 4 ("Quattro", Quickshell bar), plus `bash`, `python3` (standard library only), `sed`, and GNU
+`timeout` — all present on a stock Omarchy install. Nothing else is pulled in.
+
+Local state written by the plugin is confined to `~/.local/state/omarchy-jellyfin/` (`endpoint.json` for
+failover memory and `posters/` for sanitized local poster thumbnails, capped at 32 files, written atomically
+through symlink-safe directory descriptors).
 
 ## Remove
 
@@ -153,17 +169,18 @@ one-click action with no side effects.
 | File | Role |
 |---|---|
 | `manifest.json` | Identity, `bar-widget` kind, `refreshIntervalSec` setting |
-| `backend.sh` | Config + curl + HTTP status handling. The only thing that talks to Jellyfin |
-| `flatten.py` | Turns `/Sessions` into one flat line. Separate file **on purpose** — a bash heredoc and piped stdin cannot coexist, and it makes the transform testable against a fixture |
-| `JellyfinService.qml` | Poll cadence, `Process`, parsed state. No layout |
-| `Panel.qml` | Bar button + popout. Presentation only |
-| `Readiness.qml` / `.js` | When to poll, and when a failure is old enough to be worth showing. The logic is a pure function so it can be tested without a bar or a reboot |
+| `backend.sh` | Entry point for `poll`, `control`, and `artwork` with `timeout -k 2` outer deadlines |
+| `jellyfin.py` | Config validation, loopback-only plain-HTTP / verified HTTPS transport, bounded DNS/TLS/IO, non-recursive failover, strict image sanitization, and safe state/cache I/O |
+| `flatten.py` | Turns `/Sessions` into one bounded flat line using the local poster cache only (zero network I/O) |
+| `control.py` | One validated command to one session. Separate route for transport vs general commands |
+| `JellyfinService.qml` | Poll cadence, async artwork worker with negative-cache cooldown, watchdog timers, and sanitized state |
+| `Panel.qml` | Bar button + popout. Presentation only, with strict `file:///` poster and `http(s)://` link guards |
+| `Readiness.qml` / `.js` | When to poll, and when a failure is old enough to be worth showing |
 | `Readiness.test.js` | `node Readiness.test.js` — the grace-window decision table |
-| `control.py` | One command to one session. Separate route for transport vs general commands |
-| `backend-config.test.sh` | `bash backend-config.test.sh` — config parsing against a stub server |
-| `state-write-safety.test.sh` | `bash state-write-safety.test.sh` — state writes never follow a planted symlink and refuse a state directory others can write |
-| `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — artwork is fetched through the byte-limited, deadline-bounded transport (capped in count and total elapsed time per poll), checked as a real raster image, cached safely, and loaded in QML only via `file:///` |
-| `plain-text.test.sh` | `bash plain-text.test.sh` — every Text element in every `.qml` sets `textFormat: Text.PlainText`, so server-supplied strings are never read as markup |
+| `backend-config.test.sh` | `bash backend-config.test.sh` — config parsing, loopback boundary, DNS/TLS deadlines, non-recursive failover, and control/flatten hardening |
+| `state-write-safety.test.sh` | `bash state-write-safety.test.sh` — state writes never follow a planted symlink and refuse unsafe ancestors |
+| `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — decoupled async artwork worker, strict PNG/JPEG/WebP/GIF sanitization & metadata stripping, safe caching, and QML guards |
+| `plain-text.test.sh` | `bash plain-text.test.sh` — every Text element in every `.qml` sets `textFormat: Text.PlainText` |
 | `jellyfin.png` / `.svg` | Bar icon and popup header mark |
 
 ## Preview image
@@ -182,10 +199,7 @@ library metadata is reproduced anywhere in this repository.
 ## Credits and trademarks
 
 Icon from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (`jellyfin.svg`,
-`jellyfin.png`), licensed **Apache-2.0**. It replaced a hand-drawn jellyfish-with-play-triangle:
-Jellyfin's real mark is a rounded triangle, not a jellyfish, which also makes it harder to confuse
-with the Seerr orb sitting beside it in the same bar. "Playing" is carried by the widget being
-visible at all — it hides when idle — so the icon does not need to say it a second time.
+`jellyfin.png`), licensed **Apache-2.0**.
 
 The Jellyfin name and logo are trademarks of the Jellyfin project, used here for identification
 only. This plugin is not affiliated with or endorsed by it. Plugin code is MIT — see `LICENSE`.
@@ -199,10 +213,9 @@ Controls target the **session**, not the item. Jellyfin routes commands to the c
 playing, so two devices watching the same film are two independent remotes — which is why the
 buttons sit per-stream rather than once at the bottom.
 
-- **`controllable` requires BOTH `SupportsRemoteControl` and `SupportsMediaControl`.** They cover
-  different routes (`/Command` and `/Playing` respectively) and a client can advertise one without
-  the other. When false the buttons grey out and the panel names the client that cannot be driven,
-  rather than leaving a dead row to be guessed at.
+- **`controllable` requires BOTH `SupportsRemoteControl` and `SupportsMediaControl`** (and a valid
+  `session_id` matching `^[A-Za-z0-9_-]{1,128}$`). When false the buttons grey out and the panel names the
+  client that cannot be driven, rather than leaving a dead row to be guessed at.
 - **Seek is absolute-only on Jellyfin**, so `control.py` reads a fresh `PositionTicks` and computes
   the target itself instead of trusting the panel's number, which is up to one poll interval stale.
   It clamps to just short of the runtime: seeking past the end makes a client stop dead rather than
@@ -214,9 +227,6 @@ buttons sit per-stream rather than once at the bottom.
   refused must not render as paused just because it was asked for. The confirming poll is deferred
   400ms, because the client ACKs through Jellyfin before it has applied anything.
 
-Verified against a Kodi client on 2026-08-13: play/pause both directions, ±30s seek accurate to the
-second, and volume audible through HDMI-CEC to an AV receiver.
-
 ```bash
 ./backend.sh control <session_id> playpause   # next previous stop back30 fwd30 volup voldown mute
 ```
@@ -224,34 +234,34 @@ second, and volume audible through HDMI-CEC to an AV receiver.
 ## Poster artwork
 
 Each stream shows a poster: the **series** poster for an episode, the item's own `Primary` for a
-film. A series poster is what "poster artwork" means for TV — tall, recognisable, identical across a
-season — whereas an episode's own `Primary` is a still frame from that episode, often a dark or
-ambiguous one. Content with no artwork simply shows no thumbnail.
+film. Content with no artwork simply shows no thumbnail.
 
-Three decisions worth keeping:
+Key design guarantees:
 
-- **Fetched and validated by the backend, never loaded directly by Qt `Image`.** `flatten.py` downloads
-  artwork through `jellyfin.py`'s hardened transport (private/loopback boundary on plain HTTP, HTTPS
-  required on `public_url`, redirects refused), capped at **1 MiB** per response. Each download is checked
-  for valid raster format headers and bounded pixel dimensions (JPEG, PNG, WebP, or GIF only — SVG and
-  malformed payloads are rejected), written atomically under `~/.local/state/omarchy-jellyfin/posters/`
-  using the same symlink-safe descriptor checks as `endpoint.json` (bounded to 32 cached files), and
-  handed to QML as a local `file:///` URI. `Panel.qml` refuses any non-`file:///` source.
-- **Bounded per-poll artwork budget.** Uncached poster fetches are deduplicated within a poll, capped at
-  **4 network fetches** per poll, and bounded by a shared **2.0s total wall-clock deadline** (with
-  per-request wall-clock deadlines of 1.5s on LAN / 2.0s on public enforced across connect, TLS, headers,
-  and body reads so slow-drip responses cannot extend a socket timeout). Cached posters on disk are still
-  served immediately even if the network budget is exhausted, and any deferred posters populate on the next
-  poll without blocking playback status.
-- **No credential is attached to the image request.** Jellyfin serves `/Items/<id>/Images/*`
-  unauthenticated, so the API token never leaves the authenticated `/Sessions` and control requests.
-- **Posters load over the API address that answered, not `web_base`.** `backend.sh` passes both: `web_base` builds
-  the click-through link that must work from anywhere, `API_BASE` is where artwork is fetched from. Otherwise every
-  poll would drag artwork through the public edge to display it at home.
-
-`maxHeight=180` makes Jellyfin serve a ~20KB scaled copy instead of the full-size original, and it
-caches the scaled version after the first request. The image `tag` is part of the local cache key so a
-changed poster busts the cache.
+- **Decoupled from playback publication.** `flatten.py` checks only the local validated poster cache (zero
+  network I/O during poll) and emits `poster_target` for uncached items. `JellyfinService.qml` publishes the
+  stream list immediately and invokes `backend.sh artwork` asynchronously afterward, updating `svc.streams`
+  in-place when posters finish. Failed or rejected posters enter a 60s negative-cache cooldown in QML so
+  bad artwork is not retried on every poll.
+- **Strict image sanitization and metadata stripping.** Artwork downloads are unauthenticated, capped at
+  **1 MiB**, **2048 px** per side, and **4,194,304 pixels**, and strictly sanitized before touching disk:
+  - **PNG:** verifies CRCs on every chunk, validates `(color_type, bit_depth)`, `PLTE`/`tRNS`, and contiguous
+    `IDAT`, rejects APNG (`acTL`/`fcTL`/`fdAT`), stream-decompresses `IDAT` against the exact expected scanline
+    size (including Adam7) and zlib EOF to stop decompression bombs, requires `IEND` with no trailing bytes,
+    and strips **all** ancillary chunks except validated optional `tRNS`.
+  - **JPEG:** walks the full stream `SOI`..`EOI` (handling `FF 00` stuffing and `FF D0-D7` restarts), requires
+    a single 8-bit `SOF0`/`SOF1`/`SOF2` and `<= 16` `SOS` scans, rejects `DNL` and trailing bytes, and strips
+    **all** `APP*` and `COM` metadata segments.
+  - **WebP:** checks exact RIFF length, rejects animated (`VP8X` anim bit / `ANIM` / `ANMF`), validates
+    `VP8 `/`VP8L` dimensions, strips `ICCP`/`EXIF`/`XMP `/unknown chunks, and rebuilds a clean RIFF container.
+  - **GIF:** rejects multi-frame GIFs, validates dimensions and LZW minimum code size, strips
+    Comment/Application/PlainText extensions (keeping only an optional 4-byte GCE), and requires `0x3B` with
+    no trailing bytes.
+- **Verified cache reads and strict QML image guard.** Only sanitized bytes are written atomically under
+  `~/.local/state/omarchy-jellyfin/posters/` (capped at 32 files, stale `.tmp` files pruned after 60s). Every
+  cache read re-verifies ownership, regular-file status, and sanitization idempotence, evicting legacy
+  unstripped files automatically. `Panel.qml` gates `Image.source` strictly on a hashed local `file:///`
+  poster URI regex with explicit `sourceSize.width` and `sourceSize.height`.
 
 > **Editing `Panel.qml` requires `omarchy-restart-shell`.** Plugin hot-reload picks up `backend.sh`
 > and the Python helpers, but keeps serving a cached compile of the QML — the edit appears to do
@@ -268,5 +278,4 @@ changed poster busts the cache.
 - Colours come from Omarchy's own theme objects, so it follows theme switches with nothing to maintain.
 - A failed poll keeps the last known streams and marks them stale rather than blanking.
 - The 45s grace window is measured as real elapsed time, accumulated one poll at a time and sanity-checked
-  against the delay actually scheduled. It has to be: `systemd-timesyncd` makes its first correction inside
-  that very window, and a suspend moves the clock by hours.
+  against the delay actually scheduled.
