@@ -183,7 +183,7 @@ one-click action with no side effects.
 | `state-write-safety.test.sh` | `bash state-write-safety.test.sh` — state writes never follow a planted symlink and refuse unsafe ancestors |
 | `poster-fetch.test.sh` | `bash poster-fetch.test.sh` — decoupled async artwork worker, strict PNG/JPEG/WebP/GIF sanitization & metadata stripping, safe caching, and QML guards |
 | `plain-text.test.sh` | `bash plain-text.test.sh` — every Text element in every `.qml` sets `textFormat: Text.PlainText` |
-| `jellyfin.png` / `.svg` | Bar icon and popup header mark |
+| `jellyfin.png` / `.svg` | Bar icon and popup header mark (Apache-2.0 — see `LICENSE-APACHE-2.0`) |
 
 ## Preview image
 
@@ -201,7 +201,7 @@ library metadata is reproduced anywhere in this repository.
 ## Credits and trademarks
 
 Icon from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) (`jellyfin.svg`,
-`jellyfin.png`), licensed **Apache-2.0**.
+`jellyfin.png`), licensed **Apache-2.0** (see `LICENSE-APACHE-2.0`).
 
 The Jellyfin name and logo are trademarks of the Jellyfin project, used here for identification
 only. This plugin is not affiliated with or endorsed by it. Plugin code is MIT — see `LICENSE`.
